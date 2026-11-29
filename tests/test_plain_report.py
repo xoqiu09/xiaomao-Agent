@@ -125,22 +125,64 @@ class PlainReportTests(unittest.TestCase):
         self.assertTrue(all(len(l) <= 90 for l in lines), max(lines, key=len))
 
     def test_squash_merged_copy_shows_once_and_no_false_merge_step(self):
-        branch, landed = "a" * 40, "b" * 40
-        project = {"project_id": "s", "display_name": "站点", "repo_id": "rs", "changed": True,
-                   "trees": [], "activity": [], "ongoing": [], "gaps": [], "limitations": [],
-                   "commits": [{"sha": branch, "subject": "content: radar 10-30", "files": [], "evidence_id": "commit:rs:" + branch},
-                               {"sha": landed, "subject": "content: radar 10-30 (#129)", "files": [], "evidence_id": "commit:rs:" + landed}],
-                   "delivery_state": {"has_remote": True, "default_ref": "refs/remotes/origin/main",
-                                      "default_basis": "remote_head", "errors": [], "unpushed": [],
-                                      "unpushed_stale": [], "merged_by_content": [branch],
-                                      "commits": {branch: "merged", landed: "merged"},
-                                      "dirty_files": 0, "dirty_trees": 0}}
-        bundle = {"window": {"date": "2026-10-30"}, "preview": False, "inventory_errors": [],
-                  "candidates": [], "projects": [project]}
-        text = render_plain_summary(bundle, {})
-        self.assertEqual(text.count("content: radar 10-30"), 1)
-        self.assertIn("content: radar 10-30 (#129)  🟢 已合并", text)
-        self.assertNotIn("还没合进", text)
+        from tests.helpers import git
+        from tests.plain_scenario import _commit, _with_remote
+        from xiaomao.delivery_state import annotate_project
+        from xiaomao.inventory import metadata
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = _with_remote(root, "notes", "main")
+        git(repo, "switch", "-c", "display")
+        _commit(repo, "title.py", 'TITLE = "笔记"\n', "调整显示", "2026-10-02T02:00:00+00:00")
+        title = git(repo, "rev-parse", "HEAD").stdout.strip()
+        _commit(repo, "color.py", 'COLOR = "blue"\n', "调整显示", "2026-10-02T03:00:00+00:00")
+        color = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "switch", "-c", "old-main", "main")
+        _commit(repo, "title.py", 'TITLE = "笔记"\n', "先前合并的标题改动", "2026-10-01T04:00:00+00:00")
+        old_landed = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "switch", "main")
+        git(repo, "merge", "--squash", title)
+        git(repo, "commit", "-m", "调整显示 (#129)")
+        landed = git(repo, "rev-parse", "HEAD").stdout.strip()
+        _commit(repo, "font.py", 'FONT = "serif"\n', "调整显示", "2026-10-02T05:00:00+00:00")
+        same_name = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "push", "origin", "main")
+        git(repo, "switch", "display")
+        fixture_remote = "https://github.com/xoqiu09/fixture.git"
+        git(repo, "remote", "set-url", "origin", fixture_remote)
+
+        fresh_tree = {"tree_id": "fresh", "path": str(repo), "head": color}
+        stale_trees = []
+        for name in ("a-stale", "z-stale"):
+            stale = root / name
+            git(root, "clone", str(root / "notes.git"), str(stale))
+            git(stale, "fetch", str(repo), "old-main", "display")
+            git(stale, "update-ref", "refs/remotes/origin/main", old_landed)
+            git(stale, "switch", "--detach", old_landed)
+            git(stale, "remote", "set-url", "origin", fixture_remote)
+            stale_trees.append({"tree_id": name, "path": str(stale), "head": old_landed})
+
+        for scenario, extra_trees, shas, expected in (
+            ("same name, local", [], [title, color], ["调整显示  🟢 已合并", "调整显示  🟠 仅本机"]),
+            ("matching change", [], [title, landed], ["调整显示 (#129)  🟢 已合并"]),
+            ("same name, different merged change", [], [title, same_name], ["调整显示  🟢 已合并"] * 2),
+            ("stale copy first", stale_trees[:1], [title, landed], ["调整显示 (#129)  🟢 已合并"]),
+            ("fresh copy first", stale_trees[1:], [title, landed], ["调整显示 (#129)  🟢 已合并"]),
+        ):
+            with self.subTest(scenario=scenario):
+                project = {"project_id": "notes", "display_name": "笔记", "repo_id": metadata(str(repo))["repo_id"],
+                           "changed": True, "activity": [], "ongoing": [], "gaps": [], "limitations": [],
+                           "trees": [fresh_tree, *extra_trees],
+                           "commits": [{"sha": sha, "subject": git(repo, "show", "-s", "--format=%s", sha).stdout.strip(),
+                                        "evidence_id": f"commit:notes:{sha}", "files": []} for sha in shas]}
+                info = annotate_project(project, NOW)
+                self.assertEqual(info["commits"][title], "merged")
+                self.assertIn(title, info["merged_by_content"])
+                bundle = {"window": {"date": "2026-10-02"}, "inventory_errors": [], "projects": [project]}
+                text = render_plain_summary(bundle, {})
+                self.assertCountEqual([line.strip()[2:] for line in text.splitlines() if line.startswith("  · ")],
+                                      expected)
+                self.assertNotIn("还没合进", text)
 
     def test_validated_model_record_replaces_rule_line(self):
         from xiaomao.daily import build_bundle

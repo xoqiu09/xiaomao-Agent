@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -409,6 +409,26 @@ class AskTests(unittest.TestCase):
         self.assertEqual(client.calls[0]["model"], self.cfg.ask_model)                  # general model by default
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).hexdigest(), before)   # nothing written
 
+    def test_today_in_model_input_follows_configured_timezone(self):
+        ns = Namespace(question="今天笔记项目有什么进展？", days=7, project="notes", model=None)
+        for hour, expected_date in ((15, "2026-10-02"), (16, "2026-10-03")):
+            with self.subTest(today=expected_date), patch("datetime.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 10, 2, hour, tzinfo=timezone.utc)
+                client = FakeClient({"answer": "资料里没有记录。", "not_in_records": True})
+                out = io.StringIO()
+                code = ask_command(ns, self.home, client_factory=lambda cfg: client,
+                                   out=out, err=io.StringIO())
+                self.assertEqual(code, 0)
+                call, = client.calls
+                packet = json.loads(call["user"])
+                self.assertEqual([record["date"] for record in packet["records"]], ["2026-10-02"])
+                self.assertEqual(packet.get("today"), expected_date)
+                self.assertIn("「今天」指 today", call["system"])
+                self.assertIn("没有当天的晚报时，只能说当天没有晚报", call["system"])
+                expected_answer = ("现有资料里没有这项记录。\n" if hour == 15 else
+                                   "还没有 10 月 3 日的晚报，无法判断当天有没有进展。\n")
+                self.assertEqual(out.getvalue(), expected_answer)
+
     def test_answer_uses_daily_report_when_handoff_library_is_locked(self):
         library = Path(self.enterContext(tempfile.TemporaryDirectory()))
         save_config(replace(self.cfg, docs_home=str(library)))
@@ -443,9 +463,10 @@ class AskTests(unittest.TestCase):
         self.assertIn("没有注明依据", err)
 
     def test_not_in_records_ignores_the_models_claim(self):
-        for sources in ([], ["2026-10-02"]):
-            with self.subTest(sources=sources):
-                code, out, _err, _ = self.ask("上个月部署了吗", reply={
+        for question, sources in (("上个月部署了吗", []), ("上个月部署了吗", ["2026-10-02"]),
+                                  ("今天想了解昨天做了什么", [])):
+            with self.subTest(question=question, sources=sources):
+                code, out, _err, _ = self.ask(question, reply={
                     "kind": "project",
                     "answer": "样例项目已经部署。",
                     "sources": sources,

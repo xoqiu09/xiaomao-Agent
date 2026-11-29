@@ -12,6 +12,7 @@ Nothing is written to the database and no notification is sent.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 from datetime import date as Date, timedelta
@@ -26,6 +27,12 @@ MAX_BRIEF_CHARS = 400
 MAX_HANDOFFS = 5
 HANDOFF_PREVIEW_CHARS = 1500
 KINDS = ("project", "general", "defer")
+TODAY_PROGRESS_QUESTION = re.compile(
+    r"(?:今天|今日)(?P<topic>[^，。！？?；;\n]*?)"
+    r"(?:有(?:什么|哪些|啥)进展|有没有进展|是否有进展|有进展吗|"
+    r"进展(?:如何|怎么样|呢)|做了(?:什么|哪些事))\s*[。？?]?\s*$"
+)
+OTHER_PERIOD = re.compile(r"[昨前明后]天|昨日|[上本这下]周|[上下这]个月|本月|\d{1,2}\s*月\s*\d{1,2}\s*[日号]")
 
 SCHEMA = {
     "type": "object",
@@ -41,6 +48,8 @@ SCHEMA = {
 
 SYSTEM = (
     "你是小猫，用户的个人项目进度秘书。用简体中文白话回答，不超过 8 句。只输出 JSON。"
+    "「今天」指 today 给出的提问日期。晚报里的「今天」指该晚报的日期。"
+    "没有当天的晚报时，只能说当天没有晚报，不能据此说当天没有进展。"
     "资料只有用户消息里的三部分：records 是每天的晚报记录，project_briefs 是各项目是做什么的，"
     "handoffs 是用户保存的交接。每条资料都有 source 编号（记录用日期 YYYY-MM-DD）。"
     "交接的 excerpt 为 true 时只读到了节选，不能凭节选断定最终决定。"
@@ -269,9 +278,9 @@ def recent_handoffs(cfg, *, char_budget: int) -> list[dict]:
     return handoffs
 
 
-def material(cfg, days: list[dict], project: str | None) -> tuple[dict, dict, bool]:
+def material(cfg, days: list[dict], project: str | None, *, today: str) -> tuple[dict, dict, bool]:
     """The model's input, citation labels, and whether the handoff library failed."""
-    packet = {"records": days, "project_briefs": project_briefs(cfg, project),
+    packet = {"today": today, "records": days, "project_briefs": project_briefs(cfg, project),
               "handoffs": []}
     handoffs_unavailable = False
     if not project:
@@ -322,6 +331,12 @@ def answer_question(cfg, question: str, packet: dict, labels: dict, client, mode
     if checked is None:
         return {"ok": False, "error": ("现有记录无法确认，模型的回答没有采用" if project_only
                                        else "模型的回答没有注明依据，没有采用")}
+    today = packet.get("today")
+    if checked.get("not_in_records") and today and today not in labels:
+        progress = TODAY_PROGRESS_QUESTION.search(question)
+        if progress and not OTHER_PERIOD.search(progress["topic"]):
+            day = Date.fromisoformat(today)
+            checked["answer"] = f"还没有 {day.month} 月 {day.day} 日的晚报，无法判断当天有没有进展。"
     return {"ok": True, "model": model, "labels": labels, **checked}
 
 
@@ -366,7 +381,7 @@ def ask_command(ns, home: Path, *, client_factory=None, today=None, out=sys.stdo
     if ns.project and not records:
         err.write(f"最近 {days} 天还没有这个项目的晚报记录。\n")
         return 2
-    packet, labels, handoffs_unavailable = material(cfg, records, project_id)
+    packet, labels, handoffs_unavailable = material(cfg, records, project_id, today=today)
     started = None
     if client_factory is None:
         from xiaomao.ollama_runtime import ModelHostError
