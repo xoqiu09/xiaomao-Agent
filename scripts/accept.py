@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -241,7 +242,7 @@ def isolated_checks(root: Path, env: dict[str, str], report: dict) -> None:
     db_counts = {}
     db = home / "xiaomao.sqlite"
     if db.is_file():
-        with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
             db_counts["observations"] = conn.execute("SELECT count(*) FROM observations").fetchone()[0]
             db_counts["scan_runs"] = conn.execute(
                 "SELECT outcome, inserted, unchanged FROM scan_runs ORDER BY rowid"
