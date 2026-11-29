@@ -177,7 +177,7 @@ class FeatureDailyTests(unittest.TestCase):
         report = self.report_for_source_change("src/notes.ts", code, code + comment + "\n", comment,
                                                name="笔记导出", after=claim)
         self.assertNotIn(claim, report)
-        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+        self.assertIn("提交说明写着「记录笔记导出的计划」  🟢 已合并", report)
 
     def test_inline_comment_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
         code = "export const notes: string[] = [];"
@@ -186,7 +186,7 @@ class FeatureDailyTests(unittest.TestCase):
         report = self.report_for_source_change("src/notes.ts", code + "\n", f"{code} {comment}\n", comment,
                                                name="笔记导出", after=claim)
         self.assertNotIn(claim, report)
-        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+        self.assertIn("提交说明写着「记录笔记导出的计划」  🟢 已合并", report)
 
     def test_block_comment_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
         opening = "/*\n" + "  Notes planning.\n" * 300
@@ -196,7 +196,7 @@ class FeatureDailyTests(unittest.TestCase):
         report = self.report_for_source_change("src/notes.ts", opening + closing, opening + comment + "\n" + closing,
                                                comment, name="笔记导出", after=claim)
         self.assertNotIn(claim, report)
-        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+        self.assertIn("提交说明写着「记录笔记导出的计划」  🟢 已合并", report)
 
     def test_shell_comment_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
         code = "#!/bin/sh\nprintf '%s\\n' notes\n"
@@ -205,7 +205,7 @@ class FeatureDailyTests(unittest.TestCase):
         report = self.report_for_source_change("src/notes.sh", code, code + comment + "\n", comment,
                                                name="笔记导出", after=claim)
         self.assertNotIn(claim, report)
-        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+        self.assertIn("提交说明写着「记录笔记导出的计划」  🟢 已合并", report)
 
     def test_comment_like_template_text_can_support_a_feature_claim_in_the_evening_report(self):
         opening = "export const notesHelp = `\n" + "Notes help.\n" * 4

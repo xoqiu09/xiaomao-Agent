@@ -228,10 +228,10 @@ def _plain_text(record):
     return text
 
 
-def _commit_title(commit):
+def _commit_title(commit, *, fallback=UNCLEAR):
     subject = safe_text(commit.get("subject") or "", 500).strip()
     if not subject or any(term in subject for term in BANNED_TERMS):
-        return UNCLEAR
+        return fallback
     return subject if len(subject) <= 60 else subject[:59] + "…"
 
 
@@ -290,7 +290,10 @@ def _plain_items(project, notes):
             continue
         state = states.get(commit["sha"])
         tests_only = tests_by_commit[commit["sha"]]
-        text = TEST_CHANGE_TEXT if tests_only else UNCLEAR if tests_only is None else _commit_title(commit)
+        title = _commit_title(commit, fallback=None) if tests_only is False else None
+        text = TEST_CHANGE_TEXT if tests_only else UNCLEAR
+        if title is not None:
+            text = f"提交说明写着「{title}」"
         items.append({"text": text, "state": state, "feature": TEST_CHANGE_NAME if tests_only else None,
                       "label": _state_label(state, has_remote), "model": False, "tests_only": tests_only})
     dirty = 0 if pending_covered else info.get("dirty_files", 0)

@@ -77,7 +77,7 @@ class DailyRegressionTests(unittest.TestCase):
         bundle = build_bundle(self.cfg, self.conn, date="2026-10-02",
                               now=datetime.fromisoformat("2026-10-02T13:35:00+00:00"))
         body = render_plain_summary(annotate_bundle(bundle), {})
-        self.assertIn("添加读书笔记  🟠 仅本机", body)
+        self.assertIn("提交说明写着「添加读书笔记」  🟠 仅本机", body)
         self.assertIn("笔记 有 1 个提交还没推送", body)
         self.assertIn("明天从这里继续\n  1. 笔记：推送本地的 1 个提交", body)
 

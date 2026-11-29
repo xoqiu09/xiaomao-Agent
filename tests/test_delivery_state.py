@@ -109,7 +109,7 @@ class DeliveryStateTests(unittest.TestCase):
                     text = render_plain_summary(bundle, {})
                     reports.append(text)
                     self.assertEqual(unpushed_count(project["delivery_state"]), (0, False))
-                    self.assertIn(f"添加读书笔记  {label}", text)
+                    self.assertIn(f"提交说明写着「添加读书笔记」  {label}", text)
                     self.assertNotIn("提交还没推送", text)
                     self.assertFalse(any("推送本地" in step for step in plain_next_steps(bundle)))
 
