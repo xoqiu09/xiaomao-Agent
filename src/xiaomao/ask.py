@@ -45,6 +45,8 @@ SYSTEM = (
     "handoffs 是用户保存的交接。每条资料都有 source 编号（记录用日期 YYYY-MM-DD）。"
     "问题分三种，填在 kind："
     "project：关于用户项目的问题，只根据资料回答，不要猜测；说出具体做了哪些事，不要只说「有更新」；"
+    "projects 里有 changes 时优先使用这些晚报中的功能短句，缺少短句时可参考 commits 的提交标题。"
+    "引用提交标题时说明它来自提交标题，不据此断言某项功能已经实现。"
     "提到代码时说明它在哪：未提交、仅本机、已推送或已合并。sources 填用到的 source 编号。"
     "资料里没有答案时，not_in_records 填 true，answer 简短说明没有记录。"
     "general：与项目无关、而且你很有把握的常识性问题，直接回答，sources 留空。"
@@ -105,13 +107,15 @@ def _resolve_project_id(cfg, bundles: list[dict], wanted: str) -> str | None:
     return next((project_id for project_id, name in candidates if name.casefold() == folded), None)
 
 
-def project_facts(project: dict) -> dict:
-    from xiaomao.feature_render import _commit_text, _state_label
+def project_facts(project: dict, changes=()) -> dict:
+    from xiaomao.feature_render import _commit_title, _state_label
     info = project.get("delivery_state") or {}
     states = info.get("commits", {})
-    commits = [{"title": _commit_text(c), "where": _state_label(states.get(c["sha"]), info.get("has_remote"))}
+    commits = [{"title": _commit_title(c), "where": _state_label(states.get(c["sha"]), info.get("has_remote"))}
                for c in reversed(project.get("commits", []))]
     facts = {"project": project["display_name"], "commits": commits[:MAX_COMMITS_PER_PROJECT]}
+    if changes:
+        facts["changes"] = changes
     if len(commits) > MAX_COMMITS_PER_PROJECT:
         facts["more_commits"] = len(commits) - MAX_COMMITS_PER_PROJECT
     return facts
@@ -120,7 +124,7 @@ def project_facts(project: dict) -> dict:
 def project_status(project: dict, *, previously_pushed: bool = False) -> dict | None:
     """End-of-day counts and any separately dated follow-up."""
     from xiaomao.delivery_state import unpushed_count
-    from xiaomao.feature_render import _commit_text, _state_label
+    from xiaomao.feature_render import _commit_title, _state_label
 
     info = project.get("delivery_state") or {}
     check = info.get("unpushed_check")
@@ -137,7 +141,7 @@ def project_status(project: dict, *, previously_pushed: bool = False) -> dict | 
         states = check.get("commits", {})
         status["delivery_recheck"] = {
             "at": check["at"], "unpushed_commits": check["count"], "unpushed_at_least": check["incomplete"],
-            "commits": [{"title": _commit_text(c), "where": _state_label(states[c["sha"]], check.get("has_remote"))}
+            "commits": [{"title": _commit_title(c), "where": _state_label(states[c["sha"]], check.get("has_remote"))}
                         for c in reversed(project.get("commits", [])) if states.get(c["sha"])][:MAX_COMMITS_PER_PROJECT],
         }
     if observed:
@@ -150,16 +154,23 @@ def project_status(project: dict, *, previously_pushed: bool = False) -> dict | 
 def build_packet(bundles: list[dict], project: str | None = None) -> list[dict]:
     """Per-day facts filtered by the resolved project ID; oldest days drop first."""
     from xiaomao.delivery_state import preserve_window_delivery
-    from xiaomao.feature_render import plain_next_steps, plain_summary_line
+    from xiaomao.feature_render import plain_next_steps, plain_summary_line, render_plain_summary
     days = []
     previously_pushed = set()
     for bundle in bundles:
-        chosen = [dict(p) for p in bundle["projects"]
+        window_bundle = dict(bundle, projects=[dict(p) for p in bundle["projects"]])
+        chosen = [p for p in window_bundle["projects"]
                   if project is None or p["project_id"] == project or project in p.get("aliases", ())]
         if project is not None and not chosen:
             continue
-        scoped = dict(bundle, projects=chosen)
-        preserve_window_delivery(scoped)
+        preserve_window_delivery(window_bundle)
+        records = bundle.get("functional_records") or {}
+        changes = {}
+        if any(r.get("interpretation") == "model_static" for p in chosen for r in records.get(p["repo_id"], ())):
+            # Keep the full report's line limits and ordering before filtering the model's packet.
+            notes = {repo_id: {"records": rows} for repo_id, rows in records.items()}
+            render_plain_summary(window_bundle, notes, model_changes=changes)
+        scoped = dict(window_bundle, projects=chosen)
         statuses = []
         for entry in chosen:
             repo_id = entry["repo_id"]
@@ -169,7 +180,7 @@ def build_packet(bundles: list[dict], project: str | None = None) -> list[dict]:
                 if status["pushed_not_merged_in_window"]:
                     previously_pushed.add(repo_id)
         days.append({"date": bundle["window"]["date"], "summary": plain_summary_line(scoped),
-                     "projects": [project_facts(p) for p in chosen if p["changed"]],
+                     "projects": [project_facts(p, changes.get(p["repo_id"])) for p in chosen if p["changed"]],
                      "no_change": [p["display_name"] for p in chosen if not p["changed"]],
                      "status": statuses,
                      "next_steps": plain_next_steps(scoped)[:3]})

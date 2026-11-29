@@ -8,10 +8,10 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-from xiaomao.change_evidence import safe_text
+from xiaomao.change_evidence import is_test_path, safe_text
 from xiaomao.feature_context import fingerprint, match_features
 
-PROMPT_VERSION = "functional-daily-v10-separate-ongoing"
+PROMPT_VERSION = "functional-daily-v13-independent-addition-and-removal-evidence"
 CHANGE_TYPES = ("addition", "fix", "removal", "behavior", "reliability", "maintenance", "design", "unclear")
 _UNSUPPORTED = re.compile(
     r"已部署|已上线|测试.{0,12}通过|全部完成|任务完成|部署成功|已合并|已启用|"
@@ -21,7 +21,15 @@ _UNSUPPORTED = re.compile(
 _REMOVAL_CLAIM = re.compile(
     r"(?:移除|删除|删掉|取消|停用|下线)了|(?:已(?:经)?|被)(?:移除|删除|删掉|取消|停用|下线)|"
     r"不再(?:支持|提供|开放|允许使用)")
+_ADDITION_CLAIM = re.compile(
+    r"(?:新增|新加入|新引入|添加了|增加了|引入了|首次支持)|"
+    r"(?:现在|如今|现已)(?:已经|已|也)?(?:可以|能|支持|提供|允许|开放)|"
+    r"(?:^|[，。；、,;]|并(?:且)?|同时)\s*(?:支持|允许|提供|开放)")
 _TECHNICAL = re.compile(r"(?:[\w.-]+/)+[\w.-]+|\b[\w-]+\.(?:py|go|ts|tsx|js|md|rs)\b|\b[0-9a-f]{12,40}\b")
+TEST_CHANGE_NAME = "测试维护"
+TEST_CHANGE_TEXT = "更新了测试或测试样例"
+
+
 MODEL_SCHEMA = {
     "type": "object", "required": ["records"], "additionalProperties": False,
     "properties": {"records": {"type": "array", "maxItems": 30, "items": {
@@ -56,7 +64,9 @@ behavior/reliability 记录涉及完整的前后两侧改动时，before_explana
 quote_catalog 是程序从单元原文生成的引用清单。support 只输出 quote_id，选择清单中对应单元和方向的编号。
 不要重写、缩写或自行生成引用文字。每个非空 before_explanation/after_explanation 必须选择对应方向的 quote_id；每个单元也必须有引用支持。
 没有旧逻辑证据时 before_explanation 留空，不能称为修复。只有文档时 change_type=design，不能写已实现。
-文字声称功能被移除时，无论 change_type，必须引用 before 中实际删除的内容。
+只有标记为 test_evidence 的改动时 change_type=maintenance。描述功能变化必须引用 after 中实际增加的产品代码。
+文字声称功能被移除时，无论 change_type，必须引用 before 中实际删除的产品代码。
+同时描述新增和移除时，必须分别引用 after 中增加和 before 中删除的产品代码。缺少一侧依据时只描述有依据的变化。
 本轮用 behavior 或 reliability 描述行为调整，用 addition 描述新能力；不输出 fix 类型，也不在文字里断言已修复。
 注意排除名单或拒绝名单增加成员表示更多对象被排除，不能解释为支持更多对象。
 maintenance 表示内部维护；snapshot_only 只能写影响待确认。restored/gone/head_change 不得解释为新增能力。
@@ -280,8 +290,7 @@ def prepare_inference(packet, *, max_chars=48000):
                 and u["basis"] not in {"unavailable", "snapshot_only"} and not u["truncated"]
                 and not u["net_restored"] and not u["superseded"]]
     eligible.sort(key=lambda u: (u["at"], u["sequence"]), reverse=True)
-    eligible.sort(key=lambda u: (u["ongoing_only"],
-        bool(re.search(r"(?:^|/)(?:tests?|fixtures?)(?:/|_)|(?:_test\.|\.test\.)", u["path"])),
+    eligible.sort(key=lambda u: (u["ongoing_only"], is_test_path(u["path"]),
         u["kind"] != "code", -max((f["priority"] for f in u["matched_features"]), default=2),
         not bool(u["symbol"])))
     # A large project can overwhelm a local model with dozens of unrelated
@@ -308,7 +317,8 @@ def prepare_inference(packet, *, max_chars=48000):
             continue
         compact = {k: unit[k] for k in ("kind", "symbol", "before", "after", "context_before",
             "context_after", "matched_features", "origin", "ongoing_only", "variant", "basis")}
-        compact.update(unit_id=short, truncated=False, superseded=False, net_restored=False)
+        compact.update(unit_id=short, test_evidence=is_test_path(unit["path"]),
+                       truncated=False, superseded=False, net_restored=False)
         request["units"].append(compact)
         request["quote_catalog"].extend(quotes)
         if len(json.dumps(request, ensure_ascii=False, sort_keys=True)) > max_chars:
@@ -408,6 +418,9 @@ def _checked_record(item, index, used):
     typ = item.get("change_type")
     if typ not in CHANGE_TYPES:
         raise ValueError("invalid_type")
+    tests_only = all(is_test_path(u["path"]) for u in units)
+    if tests_only and typ != "maintenance":
+        raise ValueError("tests_not_implementation")
     if (typ in {"behavior", "reliability"} and not item["before"].strip()
             and any(4 <= len(u["before"].strip()) <= 600 and 4 <= len(u["after"].strip()) <= 600
                     and "[redacted" not in u["before"] and "[truncated]" not in u["before"] for u in units)):
@@ -428,10 +441,11 @@ def _checked_record(item, index, used):
     support = item.get("support")
     if not isinstance(support, list) or not support or len(support) > 400:
         raise ValueError("missing_support")
-    removal = typ == "removal" or (kinds == {"code"} and any(
-        _REMOVAL_CLAIM.search(item[field]) for field in ("feature_name", "after", "impact")))
+    claims = [item[field] for field in ("feature_name", "after", "impact")]
+    removal = typ == "removal" or (kinds == {"code"} and any(_REMOVAL_CLAIM.search(text) for text in claims))
+    addition = typ == "addition" or any(_ADDITION_CLAIM.search(text) for text in claims)
     supported, sides = set(), set()
-    removed_code_quoted = False
+    added_code_quoted = removed_code_quoted = False
     for quote in support:
         if not isinstance(quote, dict):
             raise ValueError("invalid_support")
@@ -442,12 +456,18 @@ def _checked_record(item, index, used):
             raise ValueError("unsupported_direction")
         if side == "after" and index[uid]["superseded"]:
             raise ValueError("superseded_behavior")
-        if side == "before" and text.strip() not in index[uid]["after"]:
-            removed_code_quoted = True
+        unit = index[uid]
+        if unit["kind"] == "code" and not is_test_path(unit["path"]):
+            if side == "before" and text.strip() not in unit["after"]:
+                removed_code_quoted = True
+            if side == "after" and text.strip() not in unit["before"]:
+                added_code_quoted = True
         supported.add(uid)
         sides.add(side)
     if removal and not removed_code_quoted:
         raise ValueError("removal_without_prior_behavior")
+    if kinds == {"code"} and not tests_only and (addition or not removal) and not added_code_quoted:
+        raise ValueError("change_without_product_code")
     if (supported != set(refs) or (item["before"] and "before" not in sides)
             or ("after" not in sides and not (removal and all(not u["after"] for u in units)))):
         raise ValueError("claim_without_support")
@@ -459,6 +479,9 @@ def _checked_record(item, index, used):
         record.update(before="", after="说明或设计有更新，实际功能变化尚无实现证据。", impact="")
     if kinds == {"maintenance"}:
         record.update(before="", after="内部维护有调整，未据此确认新增能力。", impact="")
+    if tests_only:
+        record.update(feature_name=TEST_CHANGE_NAME, before="", after=TEST_CHANGE_TEXT + "。", impact="",
+                      progress="maintenance")
     if not record["today"] and re.search(r"今日|今天|新增|新完成", record["after"] + record["impact"]):
         raise ValueError("old_work_not_today")
     if typ in {"fix", "reliability"}:

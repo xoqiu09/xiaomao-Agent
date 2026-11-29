@@ -105,20 +105,14 @@ def _group(project, repo_id):
     }
 
 
-def _coverage(conn, project_id, key, start, end, now, group, written_trees):
-    horizon = min(end, now).isoformat()
+def _coverage(conn, project_id, checks, start, through, group, written_trees):
     failed_trees = set()
     for error in conn.execute("SELECT at_utc,payload_json FROM events WHERE kind='daily_evidence_error' "
                               "AND project_id=? AND at_utc>=? AND at_utc<?",
-                              (project_id, start.isoformat(), end.isoformat())):
+                              (project_id, start.isoformat(), through.isoformat())):
         tree_id = json.loads(error["payload_json"]).get("worktree_id")
         group["gaps"].append(f"{tree_id}: 日报证据采集失败")
-        if error["at_utc"] < horizon:
-            failed_trees.add(tree_id)
-    checks = list(conn.execute(
-        "SELECT * FROM daily_checks WHERE scope_key=? AND at_utc<? ORDER BY at_utc,rowid",
-        (key, horizon),
-    ))
+        failed_trees.add(tree_id)
     before = [r for r in checks if r["at_utc"] < start.isoformat()]
     within = [r for r in checks if r["at_utc"] >= start.isoformat()]
     selected = before[-1:] + within
@@ -126,7 +120,7 @@ def _coverage(conn, project_id, key, start, end, now, group, written_trees):
         group["gaps"].append("该窗口没有扫描覆盖证据")
         return
     points = [max(start, datetime.fromisoformat(r["at_utc"])) for r in selected]
-    points.append(min(end, now))
+    points.append(through)
     if not before and points[0] > start:
         group["gaps"].append("首次接入或缺少窗口起点基线；此前未提交修改不可恢复")
     for a, b in zip(points, points[1:]):
@@ -158,8 +152,12 @@ def build_bundle(cfg, conn, *, date: str, now: datetime | None = None) -> dict:
     cfg = effective_config(cfg)
     now = now or datetime.now(timezone.utc)
     start, end = report_window(cfg, date)
-    window_start, horizon = start.isoformat(), min(end, now).isoformat()
+    preview = now < end
+    # Include observations through the preview clock; a formal window excludes its cutoff.
+    through = min(end, now.astimezone(timezone.utc) + timedelta(microseconds=1))
+    window_start, horizon = start.isoformat(), through.isoformat()
     groups = {}
+    latest_checkouts = {}
     for project in cfg.projects:
         if project_exclusion_reason(project):
             continue
@@ -172,6 +170,16 @@ def build_bundle(cfg, conn, *, date: str, now: datetime | None = None) -> dict:
         explicit = {w.worktree_id: w for w in project.worktrees}
         eligible_trees = []
         written_trees = set()
+        checks = list(conn.execute(
+            "SELECT rowid AS check_order,* FROM daily_checks WHERE scope_key=? AND at_utc<? ORDER BY at_utc,rowid",
+            (key, horizon),
+        ))
+        confirmed_at = {}
+        for check in checks:
+            for result in json.loads(check["results_json"]):
+                if result.get("status") in {"ok", "unchanged"} and result.get("daily_evidence_ok") is True:
+                    confirmed_at[result["worktree_id"]] = (
+                        check["at_utc"], check["check_order"], result.get("observation_id"))
         for tree in trees:
             if tree["repo_id"] != repo_id:
                 group["gaps"].append(f"{tree['tree_id']}: 登记项目包含不同仓库，需分别登记")
@@ -195,21 +203,26 @@ def build_bundle(cfg, conn, *, date: str, now: datetime | None = None) -> dict:
             eligible_trees.append(tree)
             samples = list(conn.execute(
                 "SELECT rowid AS sample_order,* FROM daily_samples WHERE scope_key=? AND tree_id=? AND repo_id=? AND at_utc<? "
-                "ORDER BY at_utc,rowid", (key, tree["tree_id"], repo_id, end.isoformat()),
+                "ORDER BY at_utc,rowid", (key, tree["tree_id"], repo_id, horizon),
             ))
             if not samples:
                 continue
             previous = None
+            last_success = None
             for row in samples:
                 state = json.loads(row["state_json"])
-                if window_start <= row["at_utc"] < horizon and state.get("status") == "ok" and not state.get("gone"):
-                    written_trees.add(tree["tree_id"])
+                if state.get("gone"):
+                    last_success = None
+                elif state.get("status") == "ok":
+                    last_success = row, state
+                    if window_start <= row["at_utc"]:
+                        written_trees.add(tree["tree_id"])
                 if window_start <= row["at_utc"] and COMMIT_HISTORY_GAP in state.get("limitations", []):
                     group["limitations"].append(COMMIT_HISTORY_GAP)
                 context = state.get("feature_context")
                 if context:
                     group["feature_contexts"][context["version"]] = context
-                if start.isoformat() <= row["at_utc"] and previous is not None and not row["baseline"]:
+                if window_start <= row["at_utc"] and previous is not None and not row["baseline"]:
                     event = _activity(previous, state, row)
                     if event:
                         group["activity"].append(event)
@@ -223,19 +236,37 @@ def build_bundle(cfg, conn, *, date: str, now: datetime | None = None) -> dict:
                 "head": state.get("head"), "gone": state.get("gone", False),
                 "last_seen": samples[-1]["at_utc"], "status": state.get("status"),
             })
-            if state.get("files") and not state.get("gone"):
-                group["ongoing"].append(dict(state, tree_id=tree["tree_id"],
-                    evidence_id="ongoing:" + samples[-1]["sample_id"], at=samples[-1]["at_utc"],
-                    sequence=samples[-1]["sample_order"],
-                    context_version=state.get("feature_context", {}).get("version")))
+            # A gone sample ends this registration's observation of the checkout.
+            if last_success is not None:
+                latest, observed = last_success
+                checkout = (repo_id, tree["path"])
+                last_seen = latest["at_utc"]
+                check_order = 0
+                confirmation = confirmed_at.get(tree["tree_id"])
+                if (confirmation is not None and confirmation[0] >= last_seen
+                        and confirmation[2] == observed.get("observation_id")):
+                    # Checks share an insertion order across registrations, even without a new sample.
+                    last_seen, check_order, _ = confirmation
+                elif latest is samples[-1] and tree["last_seen"] < horizon:
+                    last_seen = tree["last_seen"]
+                order = (last_seen, check_order, latest["at_utc"], latest["sample_order"])
+                prior_checkout = latest_checkouts.get(checkout)
+                if prior_checkout is None or order > prior_checkout[0]:
+                    ongoing = None
+                    if observed.get("files"):
+                        ongoing = dict(observed, tree_id=tree["tree_id"], evidence_id="ongoing:" + latest["sample_id"],
+                                       at=latest["at_utc"], sequence=latest["sample_order"],
+                                       context_version=observed.get("feature_context", {}).get("version"))
+                    latest_checkouts[checkout] = (order, ongoing)
             if samples[0]["at_utc"] >= start.isoformat():
                 group["gaps"].append(f"{tree['tree_id']}: 首次观察只建立基线")
             commits = conn.execute("""
                 SELECT c.payload_json,l.effective_at,l.first_seen FROM daily_commit_links l
                 JOIN daily_commits c ON c.repo_id=l.repo_id AND c.sha=l.sha
                 WHERE l.scope_key=? AND l.tree_id=? AND l.repo_id=? AND l.effective_at>=? AND l.effective_at<?
+                  AND (? OR l.first_seen<?)
                 ORDER BY l.effective_at,c.sha
-            """, (key, tree["tree_id"], repo_id, start.isoformat(), end.isoformat()))
+            """, (key, tree["tree_id"], repo_id, window_start, horizon, not preview, horizon))
             for row in commits:
                 facts = json.loads(row["payload_json"])
                 context = facts.pop("feature_context", None)
@@ -262,7 +293,10 @@ def build_bundle(cfg, conn, *, date: str, now: datetime | None = None) -> dict:
                     "branch": None, "head": None, "gone": False,
                     "last_seen": None, "status": "unobserved",
                 })
-        _coverage(conn, project.project_id, key, start, end, now, group, written_trees)
+        _coverage(conn, project.project_id, checks, start, through, group, written_trees)
+    for (repo_id, _), (_, ongoing) in latest_checkouts.items():
+        if ongoing is not None:
+            groups[repo_id]["ongoing"].append(ongoing)
     for group in groups.values():
         group["commits"].sort(key=lambda c: (c["effective_at"], c["sha"]))
         group["activity"].sort(key=_event_order)
@@ -301,7 +335,7 @@ def build_bundle(cfg, conn, *, date: str, now: datetime | None = None) -> dict:
         "schema": "xiaomao-daily-evidence-v2", "scope": scope_set(cfg),
         "window": {"date": date, "key": window_key(cfg, date), "timezone": cfg.timezone,
                    "start": start.isoformat(), "end": end.isoformat()},
-        "generated_at": now.isoformat(), "preview": now < end,
+        "generated_at": now.isoformat(), "preview": preview,
         "projects": list(groups.values()),
         "candidates": getattr(cfg, "_inventory_candidates", []),
         "inventory_errors": getattr(cfg, "_inventory_errors", []),

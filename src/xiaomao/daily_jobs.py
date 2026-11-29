@@ -295,6 +295,7 @@ def run_daily(cfg, *, date=None, scheduled=False, with_model=False, now=None,
             # of failing; late commits later repair the window (due_dates).
             # Surfaced as a collection gap: coverage becomes partial.
             effective._inventory_errors = [*getattr(effective, "_inventory_errors", []), LOCK_BUSY_NOTE]
+        collected_at = fixed_now or datetime.now(timezone.utc)
         with open_db(paths["db"]) as conn:
             # Read the append-only commit links and the bundles from one SQLite snapshot.
             # A later change to the wording must keep this collection position.
@@ -304,7 +305,7 @@ def run_daily(cfg, *, date=None, scheduled=False, with_model=False, now=None,
                 dates = due_dates(effective, conn, now)
                 if rebuild_today and today not in dates:
                     dates.append(today)
-            bundles = [build_bundle(effective, conn, date=d, now=now) for d in dates]
+            bundles = [build_bundle(effective, conn, date=d, now=collected_at) for d in dates]
             saved_windows = {}
             for bundle in bundles:
                 if bundle["preview"]:

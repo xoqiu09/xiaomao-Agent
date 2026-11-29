@@ -25,6 +25,14 @@ _ASSIGNMENT = re.compile(
     r"(?im)^.*(?:api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|mnemonic|seed[_-]?phrase)[\w-]*"
     r"""["']?\s*[:=].*$"""
 )
+_TEST_PATH = re.compile(
+    r"(?:^|/)(?:(?:tests?|fixtures?)(?:/|_)|__tests__/|tests?\.py$)|"
+    r"(?:[._](?:test|spec)\.[^/]+)$", re.IGNORECASE)
+_SWIFT_TEST_FILE = re.compile(r"Tests?\.swift$")
+
+
+def is_test_path(path: str) -> bool:
+    return bool(_TEST_PATH.search(path) or _SWIFT_TEST_FILE.search(path))
 
 
 def safe_text(value: str, limit: int = MAX_PATCH_CHARS) -> str:
@@ -210,5 +218,6 @@ def commit_evidence(repo: Path, oid: str) -> dict:
         "sha": sha, "parents": parents.split(), "author": safe_text(author, 200),
         "authored_at": authored_at, "committed_at": committed_at,
         "subject": safe_text(subject, 500), "kind": "merge" if len(parents.split()) > 1 else "commit",
-        "files": files, "path_count": len(paths), "limitations": limitations,
+        "files": files, "path_count": len(paths), "tests_only": bool(paths) and all(map(is_test_path, paths)),
+        "limitations": limitations,
     }
