@@ -16,6 +16,23 @@ MAX_SNAPSHOT = 4096
 MAX_UNITS = 16
 _DECL = re.compile(r"(?:async\s+)?(?:def|class|func|function|fn|interface|struct)\s+([\w.]+)|"
                    r"(?:export\s+)?(?:const|let)\s+(\w+)\s*=.*(?:=>|function)")
+_C_STYLE_SOURCE = {".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".swift", ".c", ".h",
+                   ".cpp", ".hpp", ".java", ".kt", ".scss"}
+_JS_SOURCE = {".js", ".jsx", ".ts", ".tsx"}
+_C_TOKENS = re.compile(r"""
+    (?P<comment>//[^\n]*|/\*.*?\*/)
+    | (?P<uncertain>\b(?:u8|u|U|L)?R"|\b(?:r|br)\#+"|\\\n)
+    | (?P<markup><[A-Za-z][\w.:/-]*(?=[\s/>])|<>)
+    | (?P<literal>"{3}.*?"{3}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)
+    | (?P<delimiter>["'`/])
+    """, re.S | re.X)
+_SH_TOKENS = re.compile(r"""
+    (?P<comment>^[ \t]*\#(?!\!)[^\n]*)
+    | (?P<literal>'[^']*'|"(?:\\.|[^"\\])*")
+    | (?P<uncertain><<|\$[({]|\\\n|["'`])
+    | \\.
+    """, re.S | re.X | re.M)
+_COMMENT_DIRECTIVE = re.compile(r"(?://|/\*)\s*(?:[!@#]|/\s*<(?:reference|amd-)|go:|\+build\b|nolint\b|eslint\b|prettier\b)")
 
 
 def _symbol(lines, index):
@@ -31,9 +48,54 @@ def _context(lines, index):
     return safe_text("\n".join([signature, *lines[max(0, index - 2):index + 3]]), 700)
 
 
+def _without_comments(source: str, suffix: str) -> str | None:
+    """Preserve literals and line breaks that separate code tokens."""
+    tokens = _SH_TOKENS if suffix == ".sh" else _C_TOKENS
+    if any(char in source for char in ("\u2028", "\u2029")):
+        return None
+    parts, end = [], 0
+    for match in tokens.finditer(source):
+        text = match[0]
+        # Leave ambiguous syntax as code, especially regexes, markup and here-documents.
+        if (match.lastgroup == "uncertain"
+                or (match.lastgroup == "markup" and suffix in {".jsx", ".tsx"})
+                or (match.lastgroup == "delimiter" and (text != "/" or suffix in _JS_SOURCE))):
+            return None
+        if match.lastgroup == "literal":
+            if ((text.startswith("`") and "${" in text)
+                    or (suffix == ".sh" and text.startswith('"') and re.search(r"\$[({]|`", text))
+                    or (suffix == ".go" and text.startswith("`") and "\\`" in text)
+                    or (suffix == ".swift" and "\\(" in text)):
+                return None
+        if match.lastgroup == "comment":
+            if _COMMENT_DIRECTIVE.match(text):
+                continue
+            if text.startswith("/*") and "/*" in text[2:] and suffix in {".rs", ".swift", ".kt"}:
+                return None
+            parts.extend((source[end:match.start()], "\0" + "\n\0" * text.count("\n")))
+            end = match.end()
+    parts.append(source[end:])
+    # Drop whole comment lines and trailing comments. Keep a separator between code tokens.
+    masked = re.sub(r"(?m)^(?:[ \t]*\0)+[ \t]*(?:\n|$)", "", "".join(parts))
+    masked = re.sub(r"(?m)(?:[ \t]*\0)+[ \t]*$", "", masked)
+    return masked.replace("\0", " ")
+
+
+def comment_only(before: str, after: str, path: str) -> bool:
+    suffix = Path(path).suffix.lower()
+    if before == after or (suffix not in _C_STYLE_SOURCE and suffix != ".sh"):
+        return False
+    if "[redacted" in before + after or "[truncated]" in before + after:
+        return False
+    left = _without_comments(before, suffix)
+    return left is not None and left == _without_comments(after, suffix)
+
+
 def _kind(before, after, path):
     if Path(path).suffix.lower() in {".md", ".rst", ".txt"}:
         return "documentation"
+    if comment_only(before, after, path):
+        return "comment"
     if path.endswith(".py"):
         try:
             if ast.dump(ast.parse(before)) == ast.dump(ast.parse(after)):

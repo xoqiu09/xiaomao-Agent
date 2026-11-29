@@ -146,7 +146,7 @@ python3.11 -m xiaomao --home /tmp/xiaomao-try projects discover --root /path/to/
 
 ### 测试
 
-目前共有 367 项测试，其中 2 项需要可选的 MCP SDK。
+目前共有 376 项测试，其中 2 项需要可选的 MCP SDK。
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3.11 -m unittest discover -s tests

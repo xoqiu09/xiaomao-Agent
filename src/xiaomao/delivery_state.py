@@ -361,5 +361,14 @@ def unit_state(unit: dict, project: dict) -> str | None:
 
 
 def record_state(record: dict, units_by_id: dict, project: dict) -> str | None:
-    """The least-advanced state among the record's units: the honest summary."""
-    return earliest(unit_state(units_by_id[u], project) for u in record.get("unit_ids", []) if u in units_by_id)
+    """Use the least-advanced state only when every referenced commit is known."""
+    states = []
+    for uid in record.get("unit_ids", []):
+        unit = units_by_id.get(uid)
+        if unit is None:
+            return None
+        state = unit_state(unit, project)
+        if unit["origin"] == "commit" and state not in ORDER:
+            return None
+        states.append(state)
+    return earliest(states)

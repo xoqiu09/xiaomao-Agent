@@ -10,6 +10,7 @@ from pathlib import Path
 
 from xiaomao.change_evidence import is_test_path, safe_text
 from xiaomao.feature_context import fingerprint, match_features
+from xiaomao.feature_evidence import comment_only
 
 PROMPT_VERSION = "functional-daily-v13-independent-addition-and-removal-evidence"
 CHANGE_TYPES = ("addition", "fix", "removal", "behavior", "reliability", "maintenance", "design", "unclear")
@@ -98,12 +99,21 @@ def project_units(project):
                 continue
             chunks = file.get("units") or [{"kind": "unknown", "symbol": "", "before": "", "after": "",
                                             "basis": "unavailable", "layer": origin}]
+            # Older saved units can still be checked when their full snapshot is available.
+            snapshot = file.get("snapshot") or {}
+            saved_comment_only = {}
             for i, chunk in enumerate(chunks):
                 unit = {k: chunk.get(k, "") for k in ("kind", "symbol", "before", "after", "context_before",
                          "context_after", "layer", "basis")}
                 effective_kind = file.get("resolution_kind") or state_kind
                 if effective_kind in {"restored", "resolved", "gone", "head_change"}:
                     unit.update(kind=effective_kind, before="", after="")
+                if snapshot and unit["kind"] == "code" and unit["basis"] == "source_diff":
+                    side = "index" if unit["layer"] == "staged" and "index" in snapshot else "after"
+                    if side not in saved_comment_only:
+                        saved_comment_only[side] = comment_only(snapshot["before"], snapshot[side], file["path"])
+                    if saved_comment_only[side]:
+                        unit["kind"] = "comment"
                 matches = match_features(context, file["path"], unit["symbol"])
                 unit.update(unit_id=ref + ":" + fingerprint([file["path"], i])[:12], evidence_id=ref,
                             path=file["path"], context_version=context_version,
@@ -204,6 +214,8 @@ def _record(units, **overlay):
         progress, after = "restored", "观察到修改后内容恢复，未计为新增能力。"
     elif kinds == {"documentation"}:
         progress, change_type, after = "design_only", "design", "说明或设计有更新，实际功能变化尚无实现证据。"
+    elif kinds == {"comment"}:
+        name, progress, change_type, after = "注释维护", "maintenance", "maintenance", "更新了代码注释。"
     elif kinds == {"maintenance"}:
         progress, change_type, after = "maintenance", "maintenance", "内部维护有调整，未据此确认新增能力。"
     elif kinds <= {"gone", "resolved", "head_change"}:
@@ -413,7 +425,7 @@ def _checked_record(item, index, used):
         raise ValueError("exclusion_is_not_wider_coverage")
     if any(u["basis"] in {"unavailable", "snapshot_only"} or u["truncated"] or u["net_restored"] for u in units):
         raise ValueError("incomplete_delta")
-    if kinds & {"unknown", "restored", "resolved", "gone", "head_change"}:
+    if kinds & {"comment", "unknown", "restored", "resolved", "gone", "head_change"}:
         raise ValueError("no_behavior_evidence")
     typ = item.get("change_type")
     if typ not in CHANGE_TYPES:

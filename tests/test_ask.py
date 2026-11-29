@@ -539,6 +539,34 @@ class AskTests(unittest.TestCase):
                                      out=io.StringIO(), err=err), 2)
         self.assertIn("最近 3 天还没有这个项目的晚报记录", err.getvalue())
 
+    def test_explicit_project_requires_sources_even_for_a_general_answer(self):
+        reply = {"kind": "general", "answer": "笔记已经上线", "sources": [],
+                 "not_in_records": False, "handoff_question": ""}
+        code, out, err, client = self.ask("笔记项目上线了吗？", project="notes", reply=reply)
+        project, = json.loads(client.calls[0]["user"])["records"][0]["projects"]
+        self.assertEqual(project["commits"], [{"title": "待办列表", "where": "🟠 仅本机"}])
+        self.assertNotIn("笔记已经上线", out + err)
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("现有记录无法确认", err)
+
+        cited = dict(reply, answer="晚报只记录了本机的待办列表。", sources=["2026-10-02"])
+        code, out, err, _ = self.ask("晚报怎么写的？", project="notes", reply=cited)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(cited["answer"], out)
+        self.assertIn("依据：10月2日的晚报", out)
+
+    def test_explicit_project_handoff_uses_a_fixed_reason_without_sources(self):
+        question = "请核查笔记项目是否已经上线。"
+        reply = {"kind": "defer", "answer": "笔记已经上线", "sources": [],
+                 "not_in_records": False, "handoff_question": question}
+        code, out, err, client = self.ask("笔记项目上线了吗？", project="notes", reply=reply)
+        project, = json.loads(client.calls[0]["user"])["records"][0]["projects"]
+        self.assertEqual(project["commits"], [{"title": "待办列表", "where": "🟠 仅本机"}])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[0], "现有记录无法确认。")
+        self.assertNotIn(reply["answer"], out)
+        self.assertIn(f"建议去问 Codex 或 Claude，可以直接粘贴：\n{question}", out)
+
     def test_general_answer_is_labelled_and_unsure_one_is_handed_off(self):
         code, out, _err, _ = self.ask("什么是 rebase", reply={
             "kind": "general", "answer": "rebase 把一串提交搬到另一个起点上重新提交。", "sources": [],
