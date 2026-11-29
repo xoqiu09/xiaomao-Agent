@@ -2,7 +2,7 @@
 
 ## 使用方式
 
-默认窗口为 Asia/Taipei 前日 21:30 至本日 21:30，左闭右开。该日 21:30 及之后的修改进入次日报。生成前补采一次；正文固定为「今日总览 → 各项目功能变化 → 仍在推进的功能 → 待确认与采集缺口」。每项目优先显示最多 5 项功能变化；详细依据保留全部条目、作者、完整 SHA、时间和工作树来源。功能理解层见 [FUNCTIONAL_DAILY.md](FUNCTIONAL_DAILY.md)。
+默认窗口为 Asia/Taipei 前日 21:30 至本日 21:30，左闭右开。该日 21:30 及之后的修改进入次日报。生成前补采一次。功能日报详细版按「今日总览 → 各项目功能变化 → 仍在推进的功能 → 待确认与采集缺口」排列。详细版的「各项目功能变化」栏，每个项目最多列出 5 项已归类的当天变化。仍在推进的工作另列。更多功能条目、完整 SHA、时间和工作树来源见日报依据。功能理解层见 [FUNCTIONAL_DAILY.md](FUNCTIONAL_DAILY.md)。
 
     xiaomao daily --date 2026-10-02
     xiaomao daily --with-model
@@ -63,5 +63,7 @@ schema 4 通过增量建表保留原观察、报告和扫描记录。schema 3 �
     .venv/bin/python -m unittest discover -s tests
     .venv/bin/python scripts/accept.py --isolated
     .venv/bin/python -m tests.daily_scenario --output /tmp/xiaomao-daily-example
+
+这条样例命令生成的 `sample-daily.txt` 是功能日报详细版。运行[功能日报的样例命令](FUNCTIONAL_DAILY.md#隔离样例和验收)，打开 `sample-body.txt`，可看到实际发送的晚报格式，每个展开的项目最多展示 3 条。样例数据和模型回答均为模拟。
 
 模型测试使用替身；通知测试使用假发送器。运行前检查进程控制动作；不停止真实模型或系统任务。样例预先标注 3 个项目、5 棵工作树、1 个去重提交、2 棵遗留/新增未提交树和 1 个候选，分别生成正文、证据包及对账结果。正式 home、外盘身份和真实模型/通知仍单独验收。

@@ -2,7 +2,7 @@
 
 ## 输出契约
 
-每个项目优先回答「功能做了什么变化、影响哪段使用流程、代码推进到哪一步」。正文最多展示 5 项；数量不足不补写。其余功能条目、完整提交、作者、工作树与原文支持在 `reports/daily-evidence/日期.txt`，可从 SwiftBar 的「查看日报依据」或 `latest daily --details --print` 查看。
+每个项目优先回答「功能做了什么变化、影响哪段使用流程、代码推进到哪一步」。详细版的「各项目功能变化」栏，每个项目最多列出 5 项已归类的当天变化。仍在推进的工作另列。实际发送的晚报每个展开的项目最多展示 3 条。更多功能条目、提交、工作树与原文支持可从 SwiftBar 的「查看日报依据」或 `latest daily --details --print` 查看，文件位于 `reports/daily-evidence/日期.txt`。
 
 一条功能记录包含功能名称、类型、修改前后说明、影响、实现进展、交付状态、来源及解释方式。实现进展与交付状态分开：已提交不能证明任务完成、测试通过、已合并或正式启用。Git 作者由程序展示，本机操作者未知。每条模型说明标为静态解读，不能替代运行证据。
 
@@ -64,6 +64,8 @@ xiaomao features set --project PROJECT_ID --file catalog.json
 .venv/bin/python -m tests.feature_scenario --output /tmp/xiaomao-feature-example
 .venv/bin/python scripts/accept.py --isolated
 ```
+
+打开样例命令生成的 `sample-body.txt`，可看到实际发送的晚报格式。样例数据和模型回答均为模拟。
 
 样例在临时目录创建 3 个仓库、5 棵工作树：同一日报提交跨副本去重，另一项目保留草稿实现，第三项目只有昨日遗留修改。断言事先标注的功能句、提交状态、窗口、项目与模型调用覆盖；文件名不能进入正文，必须可从独立依据读取。所有模型和提醒均使用替身，不控制真实进程。
 
