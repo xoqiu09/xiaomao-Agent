@@ -596,6 +596,8 @@ def cmd_open(ns: argparse.Namespace) -> int:
 
 
 def cmd_health(ns: argparse.Namespace) -> int:
+    from shlex import quote
+
     from xiaomao.ops import pilot_info, storage_over_budget
     from xiaomao.paths import STORAGE_BUDGET_BYTES
     from xiaomao.policy import dir_size_bytes
@@ -605,9 +607,11 @@ def cmd_health(ns: argparse.Namespace) -> int:
     home = _home_from_args(ns)
     cfg = load_config(home)
     db = layout(home)["db"]
-    lines = ["小猫 health", "===========", f"home：{home}", f"version：{__version__}"]
+    command = f"xiaomao --home {quote(str(home))}"
+    lines = ["小猫 health", "===========", f"当前命令版本：{__version__}", "",
+             f"当前数据目录：{home}"]
     if not db.exists():
-        lines.append("数据库不存在。先运行 xiaomao init")
+        lines.append(f"数据库不存在。先运行 {command} init")
         sys.stdout.write("\n".join(lines) + "\n")
         return 2
     with open_db_readonly(db) as conn:
@@ -624,6 +628,7 @@ def cmd_health(ns: argparse.Namespace) -> int:
         lines.append(f"存储：{used} / {STORAGE_BUDGET_BYTES} bytes over={storage_over_budget(home)}")
     scan_job = print_job()
     daily_job = print_daily_job()
+    lines.extend(["", "本机正式定时任务（按 macOS 任务名查询）"])
     lines.append(f"LaunchAgent scan：rc={scan_job.returncode}")
     for needle in ("state =", "runs =", "last exit code ="):
         for ln in scan_job.stdout.splitlines():
@@ -634,6 +639,7 @@ def cmd_health(ns: argparse.Namespace) -> int:
         for ln in daily_job.stdout.splitlines():
             if needle in ln:
                 lines.append("  " + ln.strip())
+    lines.extend(["", "Ollama 服务（按当前配置地址查询）"])
     try:
         from xiaomao.ollama_runtime import api_get, inspect_running
 
@@ -649,11 +655,16 @@ def cmd_health(ns: argparse.Namespace) -> int:
     except Exception as exc:
         lines.append(f"Ollama：未检查（{type(exc).__name__}）")
     lines.append("")
-    lines.append("查看：xiaomao status --project website")
-    lines.append("日报：xiaomao latest daily")
-    lines.append("Handoff：xiaomao latest handoff --project website")
-    lines.append("暂停推理：xiaomao pause infer")
-    lines.append("暂停扫描：xiaomao pause scan")
+    project = next((p for p in cfg.projects if not project_exclusion_reason(p)), None)
+    if project is None:
+        lines.append("当前配置没有可查询的已登记项目。")
+    else:
+        project_arg = f"--project={quote(project.project_id)}"
+        lines.append(f"查看：{command} status {project_arg}")
+        lines.append(f"交接：{command} latest handoff {project_arg}")
+    lines.append(f"日报：{command} latest daily")
+    lines.append(f"暂停推理：{command} pause infer")
+    lines.append(f"暂停扫描：{command} pause scan")
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 

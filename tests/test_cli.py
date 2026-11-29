@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from shlex import quote
 from unittest.mock import patch
 
 from xiaomao.cli import main
@@ -17,6 +19,19 @@ from tests.helpers import init_repo, website_fixture_config
 
 
 class CliTests(unittest.TestCase):
+    def test_init_starts_with_no_registered_projects(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / "home"
+        with (
+            patch("xiaomao.config._WS", str(root / "workspace")),
+            patch("xiaomao.config._HOME", str(root / "user")),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(["--home", str(home), "init"]), 0)
+
+        config = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["projects"], [], "a fresh home should have no projects")
+
     def test_pause_and_resume_scan_with_xiaomao_home_skip_scheduler(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         user_home = root / "user"
@@ -171,6 +186,49 @@ class CliTests(unittest.TestCase):
         self.assertIn("最近一次扫描成功", out)
         self.assertIn("推理已暂停", out)
         self.assertIn("推理已恢复", out)
+
+    def test_trial_health_labels_status_sources_and_uses_its_own_config(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / "trial home"
+        home_args = ["--home", str(home)]
+        resolved_home = home.resolve()
+        command = f"xiaomao --home {quote(str(resolved_home))}"
+        scan_job = subprocess.CompletedProcess([], 0, "state = running\n", "")
+        daily_job = subprocess.CompletedProcess([], 0, "state = waiting\n", "")
+
+        with (
+            patch("xiaomao.schedule.print_job", return_value=scan_job),
+            patch("xiaomao.schedule.print_daily_job", return_value=daily_job),
+            patch("xiaomao.ollama_runtime.inspect_running", return_value={"reachable": False, "host": "isolated"}),
+            patch("xiaomao.ollama_runtime.api_get", return_value=None),
+        ):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main([*home_args, "init"]), 0)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*home_args, "health"]), 0)
+            empty = output.getvalue()
+
+            cfg = website_fixture_config(home, init_repo(root / "repo"))
+            cfg.projects[0].project_id = "tryout"
+            save_config(cfg)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*home_args, "health"]), 0)
+            registered = output.getvalue()
+
+        with self.subTest("状态来源"):
+            self.assertIn(f"当前数据目录：{resolved_home}\n最近一次扫描成功：尚无", empty)
+            self.assertIn(
+                "本机正式定时任务（按 macOS 任务名查询）\nLaunchAgent scan：rc=0\n  state = running", empty
+            )
+            self.assertIn("LaunchAgent daily：rc=0\n  state = waiting", empty)
+            self.assertIn("Ollama 服务（按当前配置地址查询）\nOllama 可达：False host=isolated", empty)
+        with self.subTest("空清单"):
+            self.assertIn("当前配置没有可查询的已登记项目。", empty)
+            self.assertNotIn("--project", empty)
+            self.assertIn(f"暂停扫描：{command} pause scan", empty)
+        with self.subTest("已登记项目"):
+            self.assertIn(f"查看：{command} status --project=tryout", registered)
+            self.assertIn(f"交接：{command} latest handoff --project=tryout", registered)
 
     def test_scan_preserves_notification_setting_saved_after_config_read(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
