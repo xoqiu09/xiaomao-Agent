@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.plain_scenario import NOW, build, make_day
 from xiaomao.daily_jobs import run_daily
-from xiaomao.feature_render import BANNED_TERMS, PLAIN_MAX_LINES, render_plain_summary
+from xiaomao.feature_render import BANNED_TERMS, PLAIN_MAX_LINES, plain_menu_lines, render_plain_summary
 
 
 class PlainReportTests(unittest.TestCase):
@@ -44,6 +44,21 @@ class PlainReportTests(unittest.TestCase):
         self.assertIn("🟠 仅本机", self.line("空结果提示"))
         self.assertIn("另有 1 处改动还没提交", self.body)
 
+    def test_rule_report_attributes_commit_title_separately_from_code_state(self):
+        bundle = self._export_bundle()
+        project, = bundle["projects"]
+        for subject, text in (
+            ("测试全部通过，已上线", "提交说明写着「测试全部通过，已上线」"),
+            ("这条看不出具体做了什么", "提交说明写着「这条看不出具体做了什么」"),
+            ("", "这条看不出具体做了什么"),
+            ("未核实的提交标题", "这条看不出具体做了什么"),
+        ):
+            with self.subTest(subject=subject):
+                project["commits"][0]["subject"] = subject
+                line = f"{text}  🟢 已合并"
+                self.assertIn(f"  · {line}", render_plain_summary(bundle, {}).splitlines())
+                self.assertIn(f"读书笔记：{line}", plain_menu_lines(bundle, {}))
+
     def test_default_branch_not_main(self):
         self.assertIn("🟢 已合并", self.line("对账异常时暂停签名"))   # on trunk
         self.assertIn("🔵 已推送", self.line("对账恢复入口"))         # only on a branch named main
@@ -69,8 +84,8 @@ class PlainReportTests(unittest.TestCase):
         menu = (Path(self.cfg.home) / "reports/briefing/menu-2026-10-02.txt").read_text()
         today, idle, _model_used = parse_menu_briefing(menu)
         self.assertEqual(today[0], self.body.splitlines()[1])
-        self.assertEqual(today[1], "xiuqiu-site：空结果提示  🟠 仅本机（另有 2 项）")
-        self.assertIn("笔记工具（无远端）：待办列表  🟠 仅本机", today)
+        self.assertEqual(today[1], "xiuqiu-site：提交说明写着「空结果提示」  🟠 仅本机（另有 2 项）")
+        self.assertIn("笔记工具（无远端）：提交说明写着「待办列表」  🟠 仅本机", today)
         self.assertEqual(today[-1], "明天先：xiuqiu-site：推送本地的 1 个提交")
         self.assertLessEqual(len(today), 5)
         for term in (*BANNED_TERMS, "待确认", "部分覆盖", "未观察到新增变化", "历史活跃度"):
@@ -163,11 +178,11 @@ class PlainReportTests(unittest.TestCase):
             stale_trees.append({"tree_id": name, "path": str(stale), "head": old_landed})
 
         for scenario, extra_trees, shas, expected in (
-            ("same name, local", [], [title, color], ["调整显示  🟢 已合并", "调整显示  🟠 仅本机"]),
-            ("matching change", [], [title, landed], ["调整显示 (#129)  🟢 已合并"]),
-            ("same name, different merged change", [], [title, same_name], ["调整显示  🟢 已合并"] * 2),
-            ("stale copy first", stale_trees[:1], [title, landed], ["调整显示 (#129)  🟢 已合并"]),
-            ("fresh copy first", stale_trees[1:], [title, landed], ["调整显示 (#129)  🟢 已合并"]),
+            ("same name, local", [], [title, color], ["提交说明写着「调整显示」  🟢 已合并", "提交说明写着「调整显示」  🟠 仅本机"]),
+            ("matching change", [], [title, landed], ["提交说明写着「调整显示 (#129)」  🟢 已合并"]),
+            ("same name, different merged change", [], [title, same_name], ["提交说明写着「调整显示」  🟢 已合并"] * 2),
+            ("stale copy first", stale_trees[:1], [title, landed], ["提交说明写着「调整显示 (#129)」  🟢 已合并"]),
+            ("fresh copy first", stale_trees[1:], [title, landed], ["提交说明写着「调整显示 (#129)」  🟢 已合并"]),
         ):
             with self.subTest(scenario=scenario):
                 project = {"project_id": "notes", "display_name": "笔记", "repo_id": metadata(str(repo))["repo_id"],
@@ -228,7 +243,7 @@ class PlainReportTests(unittest.TestCase):
         bundle = self._export_bundle()
         project, = bundle["projects"]
         old_explanation = "笔记可以导出为逗号分隔的文件。"
-        merged_line = "导出时保留笔记标题  🟢 已合并"
+        merged_line = "提交说明写着「导出时保留笔记标题」  🟢 已合并"
         self.assertIn(merged_line, render_plain_summary(bundle, {}))
         packet = model_packet(bundle, project)
         old_units = [unit for unit in packet["units"] if unit["ongoing_only"]]
@@ -250,7 +265,7 @@ class PlainReportTests(unittest.TestCase):
         note = validate_records(project, packet, response(packet, explanation)["json"])
         text = render_plain_summary(bundle, {"notes": note}, supplemented=bool(note["accepted"]))
 
-        self.assertIn("导出时保留笔记标题  🟢 已合并", text)
+        self.assertIn("提交说明写着「导出时保留笔记标题」  🟢 已合并", text)
         self.assertNotIn(explanation.rstrip("。"), text)
         self.assertEqual((note["accepted"], note["rejected"]), (0, 1))
         self.assertCountEqual([record["today"] for record in note["records"]], [True, False])
@@ -288,7 +303,7 @@ class PlainReportTests(unittest.TestCase):
 
                 notes = summarize_projects(cfg, bundle, client)
                 text = render_plain_summary(bundle, notes)
-                self.assertIn("导出时保留笔记标题  🟢 已合并", text)
+                self.assertIn("提交说明写着「导出时保留笔记标题」  🟢 已合并", text)
                 self.assertNotIn("笔记可以导出为逗号分隔的文件", text)
                 client.generate_json.assert_called_once()
 
