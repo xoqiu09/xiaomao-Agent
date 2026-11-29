@@ -318,6 +318,30 @@ class AskTests(unittest.TestCase):
         self.assertNotIn("QAI", status)                                   # nothing pending
         self.assertEqual(self.packet("不存在的项目"), [])
 
+    def test_ask_for_one_project_keeps_the_latest_zero_or_failed_push_check(self):
+        yesterday, today = "2026-10-02", "2026-10-03"
+        first_check = f"{yesterday}T13:30:00+00:00"
+        second_check = f"{today}T13:30:00+00:00"
+        project = {"project_id": "notes", "repo_id": "notes", "display_name": "笔记工具", "changed": False,
+                   "commits": [], "ongoing": [], "activity": [], "trees": []}
+        first = {"has_remote": True, "unpushed": ["a" * 40], "dirty_files": 0, "unpushed_window_at": first_check}
+        for lookup_failed, latest_count in ((False, 0), (True, None)):
+            with self.subTest(lookup_failed=lookup_failed):
+                second = {"has_remote": True, "unpushed": [], "dirty_files": 0, "unpushed_window_at": second_check,
+                          "unpushed_incomplete": lookup_failed}
+                bundles = [{"window": {"date": day}, "projects": [dict(project, delivery_state=state)]}
+                           for day, state in ((yesterday, first), (today, second))]
+                with patch("xiaomao.ask.recent_bundles", return_value=bundles):
+                    code, _out, err, client = self.ask("笔记工具现在还有几条没推送？", project="notes", days=2)
+
+                self.assertEqual(code, 0, err)
+                records = json.loads(client.calls[0]["user"])["records"]
+                counts = [[(s["unpushed_commits"], s["uncommitted_files"], s.get("unpushed_window_at"))
+                           for s in day["status"]] for day in records]
+                self.assertEqual(counts, [[(1, 0, first_check)], [(latest_count, 0, second_check)]])
+                if lookup_failed:
+                    self.assertIn("未推送数量没查到", records[1]["summary"])
+
     def test_pushed_not_merged_daily_count_is_not_the_project_total(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         repo = init_repo(root / "repo")
@@ -590,7 +614,7 @@ class AskTests(unittest.TestCase):
             write_cache(self.cfg, source, {"purpose": purpose, "identities": [{"note": "/Users/x/secret"}]},
                         model=self.cfg.ask_model, chunk_count=1)
         library = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        doc = DocumentStore(library).save(title="阶段一交接", content="下一步：补测试。" * 400,
+        doc = DocumentStore(library).save(title="阶段一交接", content="下一步：补测试。" * 2000,
                                           source="claude-code", request_id="req-1")
         self.cfg.docs_home = str(library)
         save_config(self.cfg)
@@ -607,6 +631,80 @@ class AskTests(unittest.TestCase):
         self.assertEqual([b["source"] for b in sent["project_briefs"]], ["brief:website"])   # path-bearing purpose dropped
         self.assertNotIn("/Users/x/secret", client.calls[0]["user"])
         self.assertLessEqual(len(sent["handoffs"][0]["content"]), 1500)
+        self.assertTrue(sent["handoffs"][0].get("excerpt"), "超出容量的交接应标为节选")
+
+    def test_ask_reads_the_end_of_a_handoff_when_it_fits(self):
+        from xiaomao.documents import DocumentStore
+
+        library = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        draft = "草案：明天上线。\n"
+        decision = "最终决定：推迟上线。"
+        content = draft + "补" * (1548 - len(draft) - len(decision)) + decision
+        doc = DocumentStore(library).save(title="上线安排", content=content,
+                                          source="claude-code", request_id="release-plan")
+        save_config(replace(self.cfg, docs_home=str(library)))
+        self.addCleanup(save_config, self.cfg)
+
+        code, out, err, client = self.ask("最后决定什么时候上线？", reply={
+            "answer": "推迟上线。", "sources": [f"doc:{doc['document_id']}"]})
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("依据：交接《上线安排》", out)
+        handoff, = json.loads(client.calls[0]["user"])["handoffs"]
+        self.assertEqual(handoff["content"][-len(decision):], decision)
+        self.assertEqual(handoff["content"], content)
+        self.assertFalse(handoff.get("excerpt"))
+
+    def test_ask_keeps_the_saved_excerpt_label_on_short_and_paginated_handoffs(self):
+        from xiaomao.documents import DocumentStore
+
+        for content in ("草案：明天上线。", "补" * 1548):
+            with self.subTest(length=len(content)), tempfile.TemporaryDirectory() as library:
+                doc = DocumentStore(Path(library)).save(title="上线安排", content=content,
+                                                        source="claude-code", request_id="excerpt",
+                                                        completeness="excerpt")
+                save_config(replace(self.cfg, docs_home=library))
+                try:
+                    code, _out, err, client = self.ask("保存的上线安排说了什么？", reply={
+                        "answer": "只保存了节选。", "sources": [f"doc:{doc['document_id']}"]})
+                finally:
+                    save_config(self.cfg)
+
+                self.assertEqual(code, 0, err)
+                handoff, = json.loads(client.calls[0]["user"])["handoffs"]
+                self.assertEqual(handoff["content"], content)
+                self.assertIs(handoff["excerpt"], True)
+
+    def test_ask_includes_a_shorter_handoff_preview_when_space_is_tight(self):
+        from xiaomao.documents import DocumentStore
+
+        question = "上线安排说了什么？"
+        _, _, _, client = self.ask(question)
+        packet = json.loads(client.calls[0]["user"])
+        packet.pop("question")
+        budget = len(json.dumps(packet, ensure_ascii=False)) + 500
+
+        library = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        draft = "草案：明天上线。\n"
+        content = draft + '"\\\n补' * 385
+        doc = DocumentStore(library).save(title="上线安排", content=content,
+                                          source="claude-code", request_id="short-preview")
+        save_config(replace(self.cfg, docs_home=str(library)))
+        self.addCleanup(save_config, self.cfg)
+
+        with patch("xiaomao.ask.PACKET_CHAR_BUDGET", budget):
+            code, _out, err, client = self.ask(question)
+
+        self.assertEqual(code, 0, err)
+        packet = json.loads(client.calls[0]["user"])
+        packet.pop("question")
+        self.assertEqual(len(packet["handoffs"]), 1)
+        handoff = packet["handoffs"][0]
+        self.assertEqual(handoff["source"], f"doc:{doc['document_id']}")
+        self.assertTrue(handoff["content"].startswith(draft))
+        self.assertTrue(content.startswith(handoff["content"]))
+        self.assertIs(handoff["excerpt"], True)
+        self.assertLessEqual(len(json.dumps(packet, ensure_ascii=False)), budget)
 
     def test_brief_digest_does_not_follow_old_registration_or_read_raw_document(self):
         from dataclasses import replace

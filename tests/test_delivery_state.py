@@ -242,6 +242,39 @@ class DeliveryStateTests(unittest.TestCase):
         self.assertEqual(info["unpushed"], [])                         # gone is not "push this"
         self.assertEqual(sorted(info["merged_by_content"]), sorted([pushed, gone]))
 
+    def test_whitespace_in_a_title_keeps_a_different_change_local(self):
+        from xiaomao.feature_render import plain_next_steps
+
+        work = clone_with_default(self.root, "main")
+        readme = work / "README.md"
+        readme.write_text("old\ncontext\n")
+        git(work, "commit", "-am", "Set up title and adjacent line")
+        base = git(work, "rev-parse", "HEAD").stdout.strip()
+        git(work, "switch", "-c", "local-title")
+        readme.write_text("A B\ncontext\n")
+        git(work, "commit", "-am", "Local title")
+        local = git(work, "rev-parse", "HEAD").stdout.strip()
+
+        cases = (("AB", "context", "local"), ("A B", "context", "merged"),
+                 ("AB", " context", "local"), ("A B", " context", "merged"))
+        for title, context, state in cases:
+            with self.subTest(remote_title=title, remote_context=context):
+                git(work, "switch", "--detach", base)
+                if context != "context":
+                    readme.write_text(f"old\n{context}\n")
+                    git(work, "commit", "-am", "Indent adjacent line on main")
+                readme.write_text(f"{title}\n{context}\n")
+                git(work, "commit", "-am", f"Remote title {title}")
+                git(work, "update-ref", "refs/remotes/origin/main", "HEAD")
+                git(work, "switch", "local-title")
+
+                project = dict(project_for(work, [local], []), display_name="笔记")
+                info = annotate_project(project)
+                reminders = plain_next_steps({"projects": [project]})
+                pending = [local] if state == "local" else []
+                self.assertEqual((info["commits"][local], info["unpushed"], reminders),
+                                 (state, pending, ["笔记：推送本地的 1 个提交"] if pending else []))
+
     def test_squash_of_several_commits_keeps_ancestry_state(self):
         work = clone_with_default(self.root, "main")
         git(work, "switch", "-c", "feat/many")

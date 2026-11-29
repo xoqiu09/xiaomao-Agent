@@ -6,8 +6,8 @@ commit pushed from another machine may still read as local; that is a known
 stage-1 limit, recorded in the evidence, not hidden.
 
 A rebase merge or a one-commit squash merge lands the same change on the
-default branch under a new SHA. `git cherry` (patch-id, read-only) recognises
-that, so such a commit reads as merged instead of pushed or local forever.
+default branch under a new SHA. `git cherry` finds candidates, then a
+whitespace-preserving patch ID confirms the change before marking it merged.
 A squash of several commits still reads by ancestry; that limit is recorded.
 """
 from __future__ import annotations
@@ -88,12 +88,29 @@ def unpushed_commits(path: Path, view: dict, *, other_branches: bool = False) ->
 
 def merged_by_content(path: Path, oid: str, view: dict) -> bool:
     """The same change already sits on the default branch under another SHA."""
-    if not view.get("default_ref"):
+    default_ref = view.get("default_ref")
+    if not default_ref:
         return False
     # Root commits have no parent to diff against; merge commits list several lines.
-    proc = run_git(path, "cherry", view["default_ref"], oid, f"{oid}^", check=False, timeout=10)
-    lines = proc.stdout.splitlines()
-    return proc.returncode == 0 and len(lines) == 1 and lines[0] == f"- {oid}"
+    proc = run_git(path, "cherry", default_ref, oid, f"{oid}^", check=False, timeout=10)
+    if proc.returncode != 0 or proc.stdout.splitlines() != [f"- {oid}"]:
+        return False
+    # The reverse query names candidate commits on the default branch.
+    reverse = run_git(path, "cherry", oid, default_ref, timeout=10)
+    candidates = [line[2:] for line in reverse.stdout.splitlines() if line.startswith("- ")]
+    if not candidates:
+        return False
+    revisions = "\n".join([oid, *candidates, ""]).encode("ascii")
+    patches = run_git(path, "log", "--no-walk=unsorted", "--stdin", "--format=commit %H",
+                      "--patch", "--binary", "--no-renames", "--no-color", "--no-textconv", "--no-ext-diff",
+                      raw=True, input_bytes=revisions, timeout=10).stdout
+    # Match context as git cherry does, leaving added and removed lines verbatim.
+    normalized = b"\n".join(b" " + b"".join(line.split()) if line.startswith(b" ") else line
+                            for line in patches.split(b"\n"))
+    result = run_git(path, "patch-id", "--verbatim", raw=True, input_bytes=normalized, timeout=10)
+    patch_ids = {commit: patch_id for patch_id, commit in map(bytes.split, result.stdout.splitlines())}
+    local_id = patch_ids.pop(oid.encode("ascii"), None)
+    return local_id is not None and local_id in patch_ids.values()
 
 
 def commit_times(path: Path, oids: list[str]) -> dict[str, datetime]:
