@@ -243,7 +243,7 @@ def material(cfg, days: list[dict], project: str | None) -> tuple[dict, dict, bo
     return packet, labels, handoffs_unavailable
 
 
-def validated(result: dict | None, sources: set[str]) -> dict | None:
+def validated(result: dict | None, sources: set[str], *, project_only: bool = False) -> dict | None:
     data = (result or {}).get("json")
     if not isinstance(data, dict) or not isinstance(data.get("answer"), str):
         return None
@@ -253,28 +253,32 @@ def validated(result: dict | None, sources: set[str]) -> dict | None:
         question = data.get("handoff_question")
         if not isinstance(question, str) or not question.strip():
             return None
+        if project_only:
+            answer = "现有记录无法确认。"
         return {"kind": kind, "answer": answer[:600], "handoff_question": question.strip()[:300], "sources": []}
     if not answer:
         return None
-    if kind == "general":
+    if kind == "general" and not project_only:
         return {"kind": kind, "answer": answer[:2000], "sources": []}
     if data.get("not_in_records") is True:
-        return {"kind": kind, "answer": "现有资料里没有这项记录。", "sources": [], "not_in_records": True}
+        return {"kind": "project", "answer": "现有资料里没有这项记录。", "sources": [], "not_in_records": True}
     cited = {s for s in data.get("sources") or [] if isinstance(s, str)}
     if not cited or not cited.issubset(sources):
         return None
-    return {"kind": kind, "answer": answer[:2000], "sources": sorted(cited), "not_in_records": False}
+    return {"kind": "project", "answer": answer[:2000], "sources": sorted(cited), "not_in_records": False}
 
 
-def answer_question(cfg, question: str, packet: dict, labels: dict, client, model: str) -> dict:
+def answer_question(cfg, question: str, packet: dict, labels: dict, client, model: str,
+                    *, project_only: bool = False) -> dict:
     user = json.dumps({"question": question, **packet}, ensure_ascii=False)
     try:
         result = client.generate_json(model=model, system=SYSTEM, user=user, schema=SCHEMA)
     except Exception as exc:  # model failure never turns into an answer
         return {"ok": False, "error": f"本地模型调用失败（{type(exc).__name__}）"}
-    checked = validated(result, set(labels))
+    checked = validated(result, set(labels), project_only=project_only)
     if checked is None:
-        return {"ok": False, "error": "模型的回答没有注明依据，没有采用"}
+        return {"ok": False, "error": ("现有记录无法确认，模型的回答没有采用" if project_only
+                                       else "模型的回答没有注明依据，没有采用")}
     return {"ok": True, "model": model, "labels": labels, **checked}
 
 
@@ -335,7 +339,7 @@ def ask_command(ns, home: Path, *, client_factory=None, today=None, out=sys.stdo
     else:
         client = client_factory(cfg)
     try:
-        result = answer_question(cfg, ns.question, packet, labels, client, model)
+        result = answer_question(cfg, ns.question, packet, labels, client, model, project_only=project_id is not None)
     finally:
         if started is not None:
             started.terminate()

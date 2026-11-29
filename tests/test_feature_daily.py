@@ -170,6 +170,93 @@ class FeatureDailyTests(unittest.TestCase):
                 "support": [{"unit_id": unit["unit_id"], "side": "after", "quote": unit["after"]}]}]}
             self.assertEqual(validate_records(project, packet, payload)["accepted"], 0)
 
+    def test_comment_only_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
+        code = "export const notes: string[] = [];\n"
+        comment = "// TODO: 增加笔记导出"
+        claim = "现在可以导出笔记"
+        report = self.report_for_source_change("src/notes.ts", code, code + comment + "\n", comment,
+                                               name="笔记导出", after=claim)
+        self.assertNotIn(claim, report)
+        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+
+    def test_inline_comment_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
+        code = "export const notes: string[] = [];"
+        comment = "// TODO: 增加笔记导出"
+        claim = "现在可以导出笔记"
+        report = self.report_for_source_change("src/notes.ts", code + "\n", f"{code} {comment}\n", comment,
+                                               name="笔记导出", after=claim)
+        self.assertNotIn(claim, report)
+        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+
+    def test_block_comment_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
+        opening = "/*\n" + "  Notes planning.\n" * 300
+        closing = "*/\nexport const notes: string[] = [];\n"
+        comment = "  TODO: 增加笔记导出"
+        claim = "现在可以导出笔记"
+        report = self.report_for_source_change("src/notes.ts", opening + closing, opening + comment + "\n" + closing,
+                                               comment, name="笔记导出", after=claim)
+        self.assertNotIn(claim, report)
+        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+
+    def test_shell_comment_commit_cannot_support_a_feature_claim_in_the_evening_report(self):
+        code = "#!/bin/sh\nprintf '%s\\n' notes\n"
+        comment = "# TODO: 增加笔记导出"
+        claim = "现在可以导出笔记"
+        report = self.report_for_source_change("src/notes.sh", code, code + comment + "\n", comment,
+                                               name="笔记导出", after=claim)
+        self.assertNotIn(claim, report)
+        self.assertIn("记录笔记导出的计划  🟢 已合并", report)
+
+    def test_comment_like_template_text_can_support_a_feature_claim_in_the_evening_report(self):
+        opening = "export const notesHelp = `\n" + "Notes help.\n" * 4
+        closing = "`;\n"
+        example = "// example: a note starts here"
+        claim = "笔记帮助文字增加了书写示例"
+        report = self.report_for_source_change("src/notes.ts", opening + closing, opening + example + "\n" + closing,
+                                               example, name="笔记帮助", after=claim)
+        self.assertIn(f"{claim}  🟢 已合并", report)
+
+    def test_comment_only_maintenance_cannot_claim_a_feature_in_the_evening_report_title(self):
+        code = "export const notes: string[] = [];\n"
+        comment = "// TODO: 增加笔记导出"
+        claim = "现在可以导出笔记"
+        report = self.report_for_source_change("src/notes.ts", code, code + comment + "\n", comment,
+                                               name=claim, after="补充了笔记导出的计划。", kind="maintenance")
+        title = next(line for line in report.splitlines() if line.startswith("★ "))
+        self.assertNotIn(claim, title)
+        self.assertNotIn(claim, report)
+        self.assertIn("🟢 已合并", report)
+
+    def report_for_source_change(self, path, before_source, after_source, quote, *, name, after, kind="addition"):
+        from xiaomao.delivery_state import annotate_bundle
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        notes = self.repo / path
+        notes.parent.mkdir()
+        notes.write_text(before_source, encoding="utf-8")
+        git(self.repo, "add", path)
+        git(self.repo, "commit", "-m", "Add notes list")
+        git(self.repo, "remote", "add", "origin", str(self.root / "remote.git"))
+        self.scan("2026-10-01T13:00:00+00:00")
+
+        notes.write_text(after_source, encoding="utf-8")
+        git(self.repo, "commit", "-am", "记录笔记导出的计划")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.scan("2026-10-02T03:00:00+00:00")
+        bundle = self.bundle()
+        annotate_bundle(bundle)
+        project, = bundle["projects"]
+        packet = model_packet(bundle, project)
+        unit, = packet["units"]
+        uid = unit["unit_id"]
+        result = validate_records(project, packet, {"records": [{
+            "feature_name": name, "change_type": kind, "before": "", "after": after,
+            "impact": "", "unit_ids": [uid],
+            "support": [{"unit_id": uid, "side": "after", "quote": quote}],
+        }]})
+        return render_plain_summary(bundle, {project["repo_id"]: result})
+
     def test_model_quotes_direction_partial_failure_and_status_guards(self):
         from copy import deepcopy
         from tests.feature_helpers import response
@@ -329,6 +416,40 @@ class FeatureDailyTests(unittest.TestCase):
                 report = render_plain_summary(bundle, {project["repo_id"]: result})
                 self.assertIn("更新了测试或测试样例  🟢 已合并", report)
                 self.assertIn("更新了测试或测试样例  🟠 仅本机", report)
+
+    def test_feature_is_merged_only_when_both_commits_are_confirmed(self):
+        from tests.feature_helpers import response
+        from xiaomao.delivery_state import annotate_bundle, commit_state
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        git(self.repo, "remote", "add", "origin", str(self.root / "remote.git"))
+        self.scan("2026-10-01T13:00:00+00:00")
+        for path, code in (("selection.ts", "export const selectNotes = notes => notes.filter(n => n.selected);"),
+                           ("export.ts", "export const exportNotes = notes => selectNotes(notes).join(' ');")):
+            (self.repo / path).write_text(code + "\n", encoding="utf-8")
+            git(self.repo, "add", path)
+            git(self.repo, "commit", "-m", path)
+        second = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        git(self.repo, "update-ref", "refs/remotes/origin/main", second)
+        self.scan("2026-10-02T03:00:00+00:00")
+
+        claim = "现在可以将选中的笔记写成文本"
+        for unreadable, suffix in ((None, "  🟢 已合并"), (second, "")):
+            with self.subTest(unreadable=bool(unreadable)):
+                def read_state(path, oid, view):
+                    return None if oid == unreadable else commit_state(path, oid, view)
+
+                with patch("xiaomao.delivery_state.commit_state", side_effect=read_state):
+                    bundle = annotate_bundle(self.bundle())
+                project, = bundle["projects"]
+                packet = model_packet(bundle, project)
+                payload = response(packet, claim)["json"]
+                self.assertEqual(len(payload["records"][0]["unit_ids"]), 2)
+                result = validate_records(project, packet, payload)
+                report = render_plain_summary(bundle, {project["repo_id"]: result})
+                line = next(line.strip() for line in report.splitlines() if claim in line)
+                self.assertEqual(line, f"· {claim}{suffix}")
 
     def test_product_removal_does_not_support_an_addition_only_seen_in_tests(self):
         from xiaomao.feature_daily import model_packet, validate_records
