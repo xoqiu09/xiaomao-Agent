@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -54,6 +55,24 @@ class AcceptanceTests(unittest.TestCase):
         self.assertIn(".git/worktrees/", before["index_path"])
         self.assertTrue(before["index"]["sha256"])
         self.assertEqual(report["gates"]["scan_idempotent"]["database"]["observations"], 1)
+
+    def test_isolated_acceptance_closes_its_database_connection(self) -> None:
+        connections = []
+        connect = sqlite3.connect
+
+        def track_connection(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            self.addCleanup(conn.close)
+            connections.append(conn)
+            return conn
+
+        with patch.object(accept.sqlite3, "connect", side_effect=track_connection):
+            rc, report = self.invoke()
+
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(len(connections), 1)
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+            connections[0].execute("SELECT 1")
 
     def test_scan_counterexamples_make_acceptance_fail(self) -> None:
         # These are faults in actual CLI responses after real subprocess scans,
