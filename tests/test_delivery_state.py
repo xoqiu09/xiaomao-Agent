@@ -354,7 +354,7 @@ class DeliveryStateTests(unittest.TestCase):
                     side_effect=lambda path, view, **kwargs: [] if kwargs.get("other_branches") else candidates),
               patch("xiaomao.delivery_state.commit_times", side_effect=lambda _, shas: {s: times[s] for s in shas}),
               patch("xiaomao.delivery_state.merged_by_content",
-                    side_effect=lambda _, sha, view: sha == recent_merged) as check):
+                    side_effect=lambda _, sha, view: ["f" * 40] if sha == recent_merged else []) as check):
             info = annotate_project(project, now)
 
         with self.subTest(check="先核对近期提交"):

@@ -231,22 +231,23 @@ def pause_agents() -> dict[str, Any]:
 
 
 def resume_agents() -> dict[str, Any]:
-    """Load scan + daily from existing plists. Does not rewrite them."""
+    """Load scan + daily from existing plists and check both jobs."""
     out: dict[str, Any] = {}
-    scan_path = default_plist_path()
-    daily_path = default_daily_plist_path()
-    if scan_path.exists():
-        loaded = bootstrap(scan_path)
-        out["scan_bootstrap"] = loaded.returncode
-        out["scan_stderr"] = loaded.stderr.strip()[:200]
-    else:
-        out["scan_bootstrap"] = None
-        out["scan_missing"] = str(scan_path)
-    if daily_path.exists():
-        loaded = bootstrap(daily_path)
-        out["daily_bootstrap"] = loaded.returncode
-        out["daily_stderr"] = loaded.stderr.strip()[:200]
-    else:
-        out["daily_bootstrap"] = None
-        out["daily_missing"] = str(daily_path)
+    for name, path in (("scan", default_plist_path()), ("daily", default_daily_plist_path())):
+        if not path.exists():
+            out[f"{name}_bootstrap"] = None
+            out[f"{name}_missing"] = str(path)
+            continue
+        try:
+            loaded = bootstrap(path)
+        except subprocess.TimeoutExpired:
+            out[f"{name}_bootstrap"] = "超时"
+            continue
+        out[f"{name}_bootstrap"] = loaded.returncode
+        out[f"{name}_stderr"] = loaded.stderr.strip()[:200]
+    for name, print_status in (("scan", print_job), ("daily", print_daily_job)):
+        try:
+            out[f"{name}_loaded"] = print_status().returncode == 0
+        except subprocess.TimeoutExpired:
+            out[f"{name}_loaded"] = None
     return out

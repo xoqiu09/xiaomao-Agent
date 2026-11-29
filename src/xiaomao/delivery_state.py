@@ -86,20 +86,20 @@ def unpushed_commits(path: Path, view: dict, *, other_branches: bool = False) ->
     return proc.stdout.split() if proc.returncode == 0 else None
 
 
-def merged_by_content(path: Path, oid: str, view: dict) -> bool:
-    """The same change already sits on the default branch under another SHA."""
+def merged_by_content(path: Path, oid: str, view: dict) -> list[str]:
+    """Return default-branch commits that contain the same change."""
     default_ref = view.get("default_ref")
     if not default_ref:
-        return False
+        return []
     # Root commits have no parent to diff against; merge commits list several lines.
     proc = run_git(path, "cherry", default_ref, oid, f"{oid}^", check=False, timeout=10)
     if proc.returncode != 0 or proc.stdout.splitlines() != [f"- {oid}"]:
-        return False
+        return []
     # The reverse query names candidate commits on the default branch.
     reverse = run_git(path, "cherry", oid, default_ref, timeout=10)
     candidates = [line[2:] for line in reverse.stdout.splitlines() if line.startswith("- ")]
     if not candidates:
-        return False
+        return []
     revisions = "\n".join([oid, *candidates, ""]).encode("ascii")
     patches = run_git(path, "log", "--no-walk=unsorted", "--stdin", "--format=commit %H",
                       "--patch", "--binary", "--no-renames", "--no-color", "--no-textconv", "--no-ext-diff",
@@ -110,7 +110,7 @@ def merged_by_content(path: Path, oid: str, view: dict) -> bool:
     result = run_git(path, "patch-id", "--verbatim", raw=True, input_bytes=normalized, timeout=10)
     patch_ids = {commit: patch_id for patch_id, commit in map(bytes.split, result.stdout.splitlines())}
     local_id = patch_ids.pop(oid.encode("ascii"), None)
-    return local_id is not None and local_id in patch_ids.values()
+    return [commit.decode("ascii") for commit, patch_id in patch_ids.items() if patch_id == local_id]
 
 
 def commit_times(path: Path, oids: list[str]) -> dict[str, datetime]:
@@ -136,6 +136,7 @@ def annotate_project(project: dict, now: datetime | None = None) -> dict:
     live = [t for t in project["trees"] if t.get("path") and not t.get("gone") and Path(t["path"]).is_dir()]
     info = {"has_remote": None, "default_ref": None, "default_basis": None,
             "commits": {}, "unpushed": [], "unpushed_stale": [], "merged_by_content": [],
+            "merged_content_matches": {},
             "unpushed_unchecked": [], "unpushed_incomplete": False,
             "dirty_files": 0, "dirty_trees": 0, "errors": []}
 
@@ -263,16 +264,21 @@ def annotate_project(project: dict, now: datetime | None = None) -> dict:
             for path, copy_view in available:
                 remaining -= 1
                 try:
-                    merged = merged_by_content(path, sha, copy_view)
+                    matches = merged_by_content(path, sha, copy_view)
                 except GitReadError:
                     info["errors"].append(f"content_check_unavailable:{sha[:12]}")
                     complete = False
                     continue
-                if merged:
+                if matches:
                     matched.add(sha)
-                    if sha in info["commits"]:
-                        info["commits"][sha] = "merged"
-                    break
+                    if sha not in info["commits"]:
+                        break
+                    info["commits"][sha] = "merged"
+                    listed = [s for s in matches if s in info["commits"]]
+                    info["merged_content_matches"][sha] = listed
+                    # Another copy may know the matching commit shown in this report.
+                    if listed:
+                        break
             if complete:
                 checked.add(sha)
             if sha not in matched and len(available) < len(content_views):
@@ -327,7 +333,7 @@ def _window_delivery(bundle: dict, info: dict) -> tuple[dict, str | None]:
             # Older backfills kept the old unpushed list but replaced the commit labels.
             local = set(info.get("unpushed", []))
             info = dict(info, commits={sha: "local" for sha in info.get("commits", {}) if sha in local},
-                        merged_by_content=[], unpushed_stale=[], unpushed_unchecked=[], errors=[],
+                        merged_by_content=[], merged_content_matches={}, unpushed_stale=[], unpushed_unchecked=[], errors=[],
                         default_ref=None, default_basis=None)
         return info, at
     if info and not is_backfill(bundle):
@@ -359,7 +365,8 @@ def preserve_window_delivery(bundle: dict, saved: dict | None = None, *, checked
         project["delivery_state"] = dict(
             has_remote=old.get("has_remote"), default_ref=old.get("default_ref"),
             default_basis=old.get("default_basis"), commits=old.get("commits", {}),
-            merged_by_content=old.get("merged_by_content", []), unpushed=old.get("unpushed", []),
+            merged_by_content=old.get("merged_by_content", []),
+            merged_content_matches=old.get("merged_content_matches", {}), unpushed=old.get("unpushed", []),
             unpushed_stale=old.get("unpushed_stale", []), unpushed_unchecked=old.get("unpushed_unchecked", []),
             unpushed_incomplete=old.get("unpushed_incomplete", False), errors=old.get("errors", []),
             dirty_files=info.get("dirty_files", 0), dirty_trees=info.get("dirty_trees", 0),

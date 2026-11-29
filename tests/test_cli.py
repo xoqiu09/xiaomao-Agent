@@ -5,13 +5,13 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from xiaomao.cli import main
 from xiaomao.config import load_config, save_config
-from xiaomao.schedule import DAILY_PLIST_NAME, PLIST_NAME
+from xiaomao.schedule import DAILY_LABEL, DAILY_PLIST_NAME, LABEL, PLIST_NAME
 from xiaomao.store import get_meta, open_db_readonly
 from tests.helpers import init_repo, website_fixture_config
 
@@ -71,8 +71,56 @@ class CliTests(unittest.TestCase):
                 ("bootout", DAILY_PLIST_NAME),
                 ("bootstrap", PLIST_NAME),
                 ("bootstrap", DAILY_PLIST_NAME),
+                ("print", LABEL),
+                ("print", DAILY_LABEL),
             ],
         )
+
+    def test_resume_scan_checks_whether_both_jobs_are_loaded(self) -> None:
+        user_home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = user_home / "Library" / "Application Support" / "Xiaomao"
+        launch_agents = user_home / "Library" / "LaunchAgents"
+        launch_agents.mkdir(parents=True)
+        for name in (PLIST_NAME, DAILY_PLIST_NAME):
+            (launch_agents / name).touch()
+
+        for boot, status, code, message in (
+            ((0, 5), (0, 113), 1, "扫描已恢复，晚报未恢复"),
+            ((0, 0), (0, 113), 1, "扫描已恢复，晚报未恢复"),
+            ((5, 0), (113, 0), 1, "扫描未恢复，晚报已恢复"),
+            ((5, 5), (0, 0), 0, "扫描和晚报已恢复"),
+            ((0, None), (0, 113), 1, "扫描已恢复，晚报未恢复"),
+            ((None, 0), (113, 0), 1, "扫描未恢复，晚报已恢复"),
+            ((0, None), (0, 0), 0, "扫描和晚报已恢复"),
+            ((0, 0), (None, 0), 1, "扫描状态没查到，晚报已恢复"),
+            ((0, 0), (0, None), 1, "扫描已恢复，晚报状态没查到"),
+        ):
+            with self.subTest(bootstrap=boot, print_status=status):
+                returns = {"bootstrap": dict(zip((PLIST_NAME, DAILY_PLIST_NAME), boot)),
+                           "print": dict(zip((LABEL, DAILY_LABEL), status))}
+                calls = []
+
+                def launchctl(argv, *, timeout, **_kwargs):
+                    command, job = argv[1], Path(argv[-1]).name
+                    calls.append((command, job))
+                    returncode = returns[command][job]
+                    if returncode is None:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return subprocess.CompletedProcess(argv, returncode, "", "")
+
+                output = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"HOME": str(user_home)}),
+                    patch("xiaomao.schedule.subprocess.run", side_effect=launchctl),
+                    redirect_stdout(output), redirect_stderr(output),
+                ):
+                    result = main(["--home", str(home), "resume", "scan"])
+                self.assertEqual(
+                    calls, [("bootstrap", PLIST_NAME), ("bootstrap", DAILY_PLIST_NAME),
+                            ("print", LABEL), ("print", DAILY_LABEL)], output.getvalue(),
+                )
+                self.assertEqual(result, code, output.getvalue())
+                self.assertIn(message, output.getvalue())
 
     def test_cli_init_doctor_scan_status(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

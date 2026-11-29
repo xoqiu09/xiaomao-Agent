@@ -513,9 +513,15 @@ def cmd_resume(ns: argparse.Namespace) -> int:
                     f" launchctl bootstrap scan={info.get('scan_bootstrap')} "
                     f"daily={info.get('daily_bootstrap')}"
                 )
+                if not (info["scan_loaded"] and info["daily_loaded"]):
+                    status = {True: "已恢复", False: "未恢复", None: "状态没查到"}
+                    scan = "扫描" + status[info["scan_loaded"]]
+                    daily = "晚报" + status[info["daily_loaded"]]
+                    sys.stderr.write(f"{scan}，{daily}。{extra}\n")
+                    return 1
+                sys.stdout.write(f"扫描和晚报已恢复（scan_paused=0）。{extra}\n")
             else:
-                extra = "仅修改当前数据目录的扫描状态。"
-            sys.stdout.write(f"扫描已恢复（scan_paused=0）。{extra}\n")
+                sys.stdout.write("扫描已恢复（scan_paused=0）。仅修改当前数据目录的扫描状态。\n")
     return 0
 
 
