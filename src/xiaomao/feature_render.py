@@ -7,7 +7,9 @@ from datetime import date as Date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from xiaomao.feature_daily import feature_records, project_units, record_sentence
+from xiaomao.change_evidence import is_test_path, safe_text
+from xiaomao.feature_daily import (TEST_CHANGE_NAME, TEST_CHANGE_TEXT, feature_records,
+                                   project_units, record_sentence)
 
 DELIVERY = {"committed": "已提交；合并和正式启用未核实", "uncommitted": "尚未提交",
             "mixed": "部分已提交，仍有未提交工作", "observed": "已观察；交付状态待确认"}
@@ -228,12 +230,23 @@ def _plain_text(record):
     return text
 
 
-def _commit_text(commit):
-    """Rule wording for a commit: the author's own subject line, already redacted."""
-    subject = (commit.get("subject") or "").strip()
+def _commit_title(commit):
+    subject = safe_text(commit.get("subject") or "", 500).strip()
     if not subject or any(term in subject for term in BANNED_TERMS):
         return UNCLEAR
     return subject if len(subject) <= 60 else subject[:59] + "…"
+
+
+def _commit_tests_only(commit) -> bool | None:
+    """For legacy commits, an incomplete all-test prefix leaves the type unknown."""
+    if "tests_only" in commit:
+        return commit["tests_only"]
+    files = commit.get("files") or []
+    if any(not is_test_path(f["path"]) for f in files):
+        return False
+    if commit.get("path_count", len(files)) > len(files):
+        return None
+    return bool(files)
 
 
 def _plain_items(project, notes):
@@ -242,19 +255,28 @@ def _plain_items(project, notes):
     Rule lines are one per commit (its own state) plus one for uncommitted
     work, so a label never mixes commits that sit in different places.
     """
-    from xiaomao.delivery_state import record_state
+    from xiaomao.delivery_state import record_state, unit_state
     units = {u["unit_id"]: u for u in project_units(project)}
     info = project.get("delivery_state") or {}
     has_remote = info.get("has_remote")
     items, covered, pending_covered = [], set(), False
+    tests_by_commit = {c["sha"]: _commit_tests_only(c) for c in project["commits"]}
     note = notes.get(project["repo_id"])
     if note and note.get("records") is not None:
         for record in ordered_records(project, note):
             if not record["today"] or record["interpretation"] != "model_static":
                 continue
             own = [units[u] for u in record.get("unit_ids", []) if u in units]
-            covered.update(u["sha"] for u in own if u["origin"] == "commit")
+            tests_only = bool(own) and all(is_test_path(u["path"]) for u in own)
+            covered.update(u["sha"] for u in own if u["origin"] == "commit"
+                           and (not tests_only or tests_by_commit.get(u["sha"]) is True))
             pending_covered |= any(u["origin"] != "commit" for u in own)
+            if tests_only:
+                states = dict.fromkeys(unit_state(u, project) for u in own)
+                for state in states:
+                    items.append({"text": TEST_CHANGE_TEXT, "state": state, "feature": TEST_CHANGE_NAME,
+                                  "label": _state_label(state, has_remote), "model": True, "tests_only": True})
+                continue
             state = record_state(record, units, project)
             items.append({"text": _plain_text(record), "state": state, "feature": record["feature_name"],
                           "label": _state_label(state, has_remote), "model": True})
@@ -268,8 +290,10 @@ def _plain_items(project, notes):
         if commit["sha"] in copies and (commit.get("subject") or "").strip() in landed:
             continue
         state = info.get("commits", {}).get(commit["sha"])
-        items.append({"text": _commit_text(commit), "state": state,
-                      "label": _state_label(state, has_remote), "model": False})
+        tests_only = tests_by_commit[commit["sha"]]
+        text = TEST_CHANGE_TEXT if tests_only else UNCLEAR if tests_only is None else _commit_title(commit)
+        items.append({"text": text, "state": state, "feature": TEST_CHANGE_NAME if tests_only else None,
+                      "label": _state_label(state, has_remote), "model": False, "tests_only": tests_only})
     dirty = 0 if pending_covered else info.get("dirty_files", 0)
     if dirty and not items:
         items.append({"text": f"{dirty} 处改动还没提交", "state": "uncommitted",
@@ -284,6 +308,8 @@ def _plain_items(project, notes):
 def _project_title(project, items=()):
     suffix = "（无远端）" if (project.get("delivery_state") or {}).get("has_remote") is False else ""
     features = {i["feature"] for i in items if i.get("feature")} - UNKNOWN_NAMES
+    if any(not i.get("tests_only") for i in items):
+        features.discard(TEST_CHANGE_NAME)
     feature = f" · {features.pop()}" if len(features) == 1 else ""
     return project["display_name"] + suffix + feature
 
@@ -408,25 +434,34 @@ def plain_menu_lines(bundle, notes):
     return lines
 
 
-def render_plain_summary(bundle, notes, *, supplemented=False):
-    """Plain evening report: ≤40 lines, ≤3 projects × ≤3 items, each with a state label."""
+def render_plain_summary(bundle, notes, *, supplemented=False, model_changes=None):
+    """Expand up to three projects and give each remaining active project one line."""
     notes = notes or {}
     day = Date.fromisoformat(bundle["window"]["date"])
     title = f"小猫晚报 · {day.month}月{day.day}日（周{WEEKDAYS[day.weekday()]}）"
     title += " · 截止前预览" if bundle.get("preview") else ""
     title += " · 已补充解读" if supplemented else ""
     lines = [title, plain_summary_line(bundle), ""]
+    model_lines = []
+
+    def append_item(project, prefix, item):
+        if model_changes is not None and item["model"] and item["text"] != UNCLEAR:
+            model_lines.append((len(lines), project["repo_id"], item))
+        lines.append(_item_line(prefix, item))
+
     active = _ranked_active(bundle, notes)
     for project, items, dirty in active[:PLAIN_MAX_PROJECTS]:
-        lines.append(f"★ {_project_title(project, items)}")
-        lines.extend(_item_line("  · ", item) for item in items[:PLAIN_MAX_ITEMS])
+        shown = items[:PLAIN_MAX_ITEMS]
+        lines.append(f"★ {_project_title(project, shown)}")
+        for item in shown:
+            append_item(project, "  · ", item)
         if len(items) > PLAIN_MAX_ITEMS:
             lines.append(f"  （另有 {len(items) - PLAIN_MAX_ITEMS} 项变化，见依据）")
         if dirty:
             lines.append(f"  （另有 {dirty} 处改动还没提交）")
         lines.append("")
     for project, items, _dirty in active[PLAIN_MAX_PROJECTS:]:
-        lines.append(_item_line(f"· {_project_title(project)}：", items[0]))
+        append_item(project, f"· {_project_title(project)}：", items[0])
     if active[PLAIN_MAX_PROJECTS:]:
         lines.append("")
     steps = plain_next_steps(bundle)
@@ -444,4 +479,7 @@ def render_plain_summary(bundle, notes, *, supplemented=False):
     lines.append("MacBook 上还没推送的工作，小猫看不到。")
     if len(lines) > PLAIN_MAX_LINES:
         lines = lines[:PLAIN_MAX_LINES - 1] + ["（内容较多，其余见依据）"]
+        model_lines = [row for row in model_lines if row[0] < PLAIN_MAX_LINES - 1]
+    for _, repo_id, item in model_lines:
+        model_changes.setdefault(repo_id, []).append({"text": item["text"], "where": item["label"]})
     return "\n".join(lines) + "\n"

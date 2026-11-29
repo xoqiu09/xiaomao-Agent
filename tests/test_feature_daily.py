@@ -199,6 +199,255 @@ class FeatureDailyTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(validate_records(project, packet, bad)["accepted"], 0)
 
+    def test_tests_alone_cannot_support_a_feature_claim_in_the_evening_report(self):
+        from tests.feature_helpers import response
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        self.scan("2026-10-01T13:00:00+00:00")
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_export.py").write_text(
+            "def test_export():\n    assert export_notes() == 'notes'\n")
+        git(self.repo, "add", "tests/test_export.py")
+        claim = "笔记现在可以导出为文本"
+        git(self.repo, "commit", "-m", claim)
+        self.scan("2026-10-02T03:00:00+00:00")
+        bundle = self.bundle()
+        project = bundle["projects"][0]
+        commit, = project["commits"]
+        export_test, = commit["files"]
+        for path in ("tests/test_export.py", "src/export.spec.ts", "src/__tests__/export.ts"):
+            with self.subTest(path=path):
+                export_test["path"] = path
+                packet = model_packet(bundle, project)
+                payload = response(packet, claim)["json"]
+                payload["records"][0].update(feature_name="笔记导出", change_type="addition")
+                result = validate_records(project, packet, payload)
+                self.assertEqual(result["accepted"], 0)
+                report = render_plain_summary(bundle, {project["repo_id"]: result})
+                self.assertNotIn(claim, report)
+                self.assertIn("★ fixture · 测试维护", report)
+                self.assertIn("更新了测试或测试样例", report)
+
+                payload["records"][0].update(change_type="maintenance")
+                result = validate_records(project, packet, payload)
+                report = render_plain_summary(bundle, {project["repo_id"]: result})
+                self.assertEqual(result["accepted"], 1)
+                self.assertNotIn(claim, report)
+                self.assertIn("更新了测试或测试样例", report)
+
+    def test_test_whitespace_uses_a_test_heading_in_the_evening_report(self):
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        path = self.repo / "tests/test_export.py"
+        path.parent.mkdir()
+        path.write_text("def test_export():\n    assert export_notes() == 'notes'\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "Add export test")
+        self.scan("2026-10-01T13:00:00+00:00")
+        path.write_text("def test_export():\n    assert export_notes()  ==  'notes'\n")
+        git(self.repo, "commit", "-am", "Adjust whitespace in export test")
+        self.scan("2026-10-02T03:00:00+00:00")
+        bundle = self.bundle()
+        project = bundle["projects"][0]
+        packet = model_packet(bundle, project)
+        unit, = packet["units"]
+        self.assertEqual(unit["kind"], "maintenance")
+        claim = "笔记现在可以导出为文本"
+        payload = {"records": [{"feature_name": claim, "change_type": "maintenance", "before": "",
+                                "after": "调整了间距", "impact": "", "unit_ids": [unit["unit_id"]],
+                                "support": [{"unit_id": unit["unit_id"], "side": "after", "quote": unit["after"]}]}]}
+        result = validate_records(project, packet, payload)
+        report = render_plain_summary(bundle, {project["repo_id"]: result})
+        self.assertEqual(result["accepted"], 1)
+        self.assertNotIn(claim, report)
+        self.assertIn("★ fixture · 测试维护", report)
+        self.assertIn("更新了测试或测试样例", report)
+
+    def test_common_test_paths_use_test_wording_in_both_reports(self):
+        from tests.feature_helpers import response
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        self.scan("2026-10-01T13:00:00+00:00")
+        sources = {
+            "reader/tests.py": "def test_export():\n    assert export_notes() == 'notes'\n",
+            "spec/export_spec.rb": "it 'exports notes' do\n  expect(export_notes).to eq('notes')\nend\n",
+            "Tests/ReaderTests/ExportTests.swift": "func testExport() {\n    XCTAssertEqual(exportNotes(), \"notes\")\n}\n",
+        }
+        claim = "现在可以导出笔记"
+        for hour, (rel, content) in enumerate(sources.items(), start=3):
+            with self.subTest(path=rel):
+                path = self.repo / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+                git(self.repo, "add", rel)
+                git(self.repo, "commit", "-m", claim)
+                self.scan(f"2026-10-02T{hour:02}:00:00+00:00")
+                bundle = self.bundle()
+                project, = bundle["projects"]
+                packet = model_packet(bundle, project)
+                packet["units"] = [u for u in packet["units"] if u["path"] == rel]
+                payload = response(packet, claim)["json"]
+                payload["records"][0].update(change_type="addition")
+                result = validate_records(project, packet, payload)
+                self.assertEqual(result["accepted"], 0)
+                for notes in ({}, {project["repo_id"]: result}):
+                    report = render_plain_summary(bundle, notes)
+                    self.assertIn("更新了测试或测试样例", report)
+                    self.assertNotIn(claim, report)
+
+    def test_test_summary_keeps_each_delivery_state_after_model(self):
+        from tests.feature_helpers import response
+        from xiaomao.delivery_state import annotate_bundle
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        git(self.repo, "remote", "add", "origin", str(self.root / "remote.git"))
+        self.scan("2026-10-01T13:00:00+00:00")
+        (self.repo / "tests").mkdir()
+        for name in ("export", "import"):
+            path = f"tests/test_{name}.py"
+            (self.repo / path).write_text(f"def test_{name}_notes():\n    assert {name}_notes() == 'notes'\n")
+            git(self.repo, "add", path)
+            git(self.repo, "commit", "-m", f"Test {name}")
+            if name == "export":
+                git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.scan("2026-10-02T03:00:00+00:00")
+        bundle = annotate_bundle(self.bundle())
+        project, = bundle["projects"]
+        packet = model_packet(bundle, project)
+        combined, = response(packet, "补齐笔记测试")["json"]["records"]
+        combined.update(change_type="maintenance")
+        separate = [dict(combined, unit_ids=[quote["unit_id"]], support=[quote])
+                    for quote in combined["support"]]
+        for records in ([], [combined], separate):
+            with self.subTest(record_count=len(records)):
+                result = validate_records(project, packet, {"records": records})
+                self.assertEqual(result["accepted"], len(records))
+                report = render_plain_summary(bundle, {project["repo_id"]: result})
+                self.assertIn("更新了测试或测试样例  🟢 已合并", report)
+                self.assertIn("更新了测试或测试样例  🟠 仅本机", report)
+
+    def test_product_removal_does_not_support_an_addition_only_seen_in_tests(self):
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        product = self.repo / "notice.py"
+        product.write_text("def old_notice():\n    return 'older notice'\n")
+        git(self.repo, "add", "notice.py")
+        git(self.repo, "commit", "-m", "Add a notice")
+        self.scan("2026-10-01T13:00:00+00:00")
+        product.unlink()
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_export.py").write_text("def test_export():\n    assert export_notes() == 'notes'\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "Remove old notice and add an export test")
+        self.scan("2026-10-02T03:00:00+00:00")
+        bundle = self.bundle()
+        project, = bundle["projects"]
+        packet = model_packet(bundle, project)
+        removed = next(u for u in packet["units"] if u["path"] == "notice.py")
+        added = next(u for u in packet["units"] if u["path"] == "tests/test_export.py")
+        for kind, after, impact in (
+            ("removal", "移除了旧提示，现在可以导出笔记", ""),
+            ("behavior", "移除了旧提示", "新增了导出笔记的功能"),
+            ("addition", "移除了旧提示，并支持导出笔记", ""),
+        ):
+            with self.subTest(kind=kind):
+                record = {"feature_name": "笔记", "change_type": kind, "before": "", "after": after,
+                          "impact": impact, "unit_ids": [removed["unit_id"], added["unit_id"]],
+                          "support": [{"unit_id": u["unit_id"], "side": side, "quote": u[side]}
+                                      for u, side in ((removed, "before"), (added, "after"))]}
+                result = validate_records(project, packet, {"records": [record]})
+                self.assertEqual(result["accepted"], 0)
+                self.assertNotIn("导出笔记", render_plain_summary(bundle, {project["repo_id"]: result}))
+
+    def test_large_commit_uses_full_path_list_to_choose_rule_wording(self):
+        from xiaomao.change_evidence import MAX_FILES, commit_evidence
+        from xiaomao.feature_render import render_plain_summary
+
+        (self.repo / "tests").mkdir()
+        for n in range(MAX_FILES + 1):
+            (self.repo / f"tests/test_{n:03}.py").write_text("def test_note():\n    assert 'note'\n")
+        claim = "现在可以导出笔记"
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", claim)
+        commit = commit_evidence(self.repo, "HEAD")
+        self.assertEqual((len(commit["files"]), commit["path_count"]), (MAX_FILES, MAX_FILES + 1))
+
+        bundle = self.bundle()
+        project, = bundle["projects"]
+        project.update(commits=[dict(commit, evidence_id=f"commit:{commit['sha']}")], changed=True)
+        report = render_plain_summary(bundle, {})
+        self.assertNotIn(claim, report)
+        self.assertIn("更新了测试或测试样例", report)
+        project["commits"][0].pop("tests_only")
+        report = render_plain_summary(bundle, {})
+        self.assertNotIn(claim, report)
+        self.assertIn("这条看不出具体做了什么", report)
+        self.assertNotIn("测试维护", report)
+
+        (self.repo / "writer.py").write_text("def export_notes():\n    return 'notes'\n")
+        git(self.repo, "add", "writer.py")
+        git(self.repo, "commit", "--amend", "--no-edit")
+        mixed = commit_evidence(self.repo, "HEAD")
+        self.assertNotIn("writer.py", {f["path"] for f in mixed["files"]})
+        project["commits"] = [dict(mixed, evidence_id=f"commit:{mixed['sha']}")]
+        self.assertIn(claim, render_plain_summary(bundle, {}))
+
+    def test_mixed_project_has_no_test_only_heading(self):
+        from xiaomao.feature_render import render_plain_summary
+
+        self.scan("2026-10-01T13:00:00+00:00")
+        (self.repo / "bookmark.py").write_text("def bookmark(note):\n    note.starred = True\n")
+        git(self.repo, "add", "bookmark.py")
+        git(self.repo, "commit", "-m", "给笔记添加书签")
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_export.py").write_text("def test_export():\n    assert export_notes() == 'notes'\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "测试笔记导出")
+        self.scan("2026-10-02T03:00:00+00:00")
+        report = render_plain_summary(self.bundle(), {})
+        self.assertIn("给笔记添加书签", report)
+        self.assertIn("更新了测试或测试样例", report)
+        self.assertIn("★ fixture\n", report)
+
+    def test_product_code_quote_must_match_the_direction_of_the_claim(self):
+        from xiaomao.feature_daily import model_packet, validate_records
+        from xiaomao.feature_render import render_plain_summary
+
+        product = self.repo / "notes.py"
+        test = self.repo / "tests/test_export.py"
+        test.parent.mkdir()
+        product.write_text("def legacy():\n    return True\n")
+        test.write_text("def test_export():\n    assert export_notes() == ''\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-m", "Baseline")
+        self.scan("2026-10-01T13:00:00+00:00")
+        product.write_text("def legacy():\n    return False\n")
+        test.write_text("def test_export():\n    assert export_notes() == 'notes'\n")
+        git(self.repo, "commit", "-am", "Update old logic and export tests")
+        self.scan("2026-10-02T03:00:00+00:00")
+        bundle = self.bundle()
+        project = bundle["projects"][0]
+        packet = model_packet(bundle, project)
+        code = next(u for u in packet["units"] if u["path"] == "notes.py")
+        test_code = next(u for u in packet["units"] if u["path"] == "tests/test_export.py")
+        for kind, claim, code_side, test_side in (
+            ("addition", "笔记现在可以导出为文本", "before", "after"),
+            ("removal", "移除了笔记导出功能", "after", "before"),
+        ):
+            with self.subTest(kind=kind):
+                record = {"feature_name": "笔记导出", "change_type": kind, "before": "", "after": claim,
+                          "impact": "", "unit_ids": [code["unit_id"], test_code["unit_id"]],
+                          "support": [{"unit_id": u["unit_id"], "side": side, "quote": u[side]}
+                                      for u, side in ((code, code_side), (test_code, test_side))]}
+                result = validate_records(project, packet, {"records": [record]})
+                self.assertEqual(result["accepted"], 0)
+                self.assertNotIn(claim, render_plain_summary(bundle, {project["repo_id"]: result}))
+
     def test_additions_cannot_support_a_removal_in_the_evening_report(self):
         from tests.feature_helpers import response
         from xiaomao.feature_daily import model_packet, validate_records

@@ -505,6 +505,132 @@ class DailyRegressionTests(unittest.TestCase):
         self.assertEqual(len(project["commits"]), 1)
         self.assertEqual(len(project["trees"]), 2)
 
+    def test_next_step_counts_uncommitted_files_once_per_checkout(self):
+        from xiaomao.config import ProjectSpec, WorktreeSpec
+        from xiaomao.delivery_state import annotate_bundle
+        from xiaomao.feature_render import plain_next_steps
+
+        linked = self.root / "linked"
+        git(self.repo, "worktree", "add", "--detach", str(linked))
+        self.cfg.projects[0].display_name = "笔记"
+        self.cfg.projects[0].worktree_policy = "all"
+        self.cfg.projects.append(ProjectSpec("notes-linked", "笔记副本", str(linked),
+            [WorktreeSpec("notes-linked-main", str(linked))], worktree_policy="all"))
+        self.scan("2026-10-01T13:00:00+00:00")
+
+        (linked / "README.md").write_text("linked checkout edit\n")
+        self.scan("2026-10-02T03:00:00+00:00")
+        one = annotate_bundle(self.bundle())
+        self.assertEqual(len(one["projects"]), 1)
+        self.assertEqual(plain_next_steps(one), ["笔记：1 处未提交改动，记得提交"])
+
+        (self.repo / "README.md").write_text("main checkout edit\n")
+        self.scan("2026-10-02T03:05:00+00:00")
+        two = annotate_bundle(self.bundle())
+        self.assertEqual(plain_next_steps(two), ["笔记：2 处未提交改动，记得提交"])
+
+    def test_rebuilt_evening_uses_last_successful_check_before_cutoff(self):
+        from xiaomao.config import ProjectSpec, WorktreeSpec
+        from xiaomao.delivery_state import annotate_bundle
+        from xiaomao.feature_render import plain_next_steps
+
+        linked = self.root / "linked"
+        git(self.repo, "worktree", "add", "--detach", str(linked))
+        self.cfg.timezone = "Asia/Taipei"
+        self.cfg.daily_time = "21:30"
+        self.cfg.projects[0].worktree_policy = "all"
+        self.cfg.projects.append(ProjectSpec("notes-linked", "笔记副本", str(linked),
+            [WorktreeSpec("notes-linked-main", str(linked))]))
+
+        def scan_registration(at, project_id):
+            with patch("xiaomao.collect.utc_now", return_value=at):
+                return scan_authorized(self.conn, self.cfg, project_id)[project_id]
+
+        self.scan("2026-10-02T08:00:00+00:00")
+        (linked / "README.md").write_text("temporary edit\n")
+        scan_registration("2026-10-02T11:00:00+00:00", "website")
+        (linked / "README.md").write_text("hello\n")
+        confirmed, = scan_registration("2026-10-02T12:00:00+00:00", "notes-linked")
+        self.assertEqual((confirmed["status"], confirmed["daily_evidence_ok"]), ("unchanged", True))
+        self.assertEqual(plain_next_steps(annotate_bundle(self.bundle())), [])
+
+        scan_registration("2026-10-03T00:00:00+00:00", "notes-linked")
+        self.assertEqual(plain_next_steps(annotate_bundle(self.bundle())), [])
+
+    def test_same_second_unchanged_confirmation_wins_across_registrations(self):
+        from xiaomao.config import ProjectSpec, WorktreeSpec
+        from xiaomao.delivery_state import annotate_bundle
+        from xiaomao.feature_render import plain_next_steps
+
+        self.cfg.projects.append(ProjectSpec("notes-alias", "笔记副本", str(self.repo),
+            [WorktreeSpec("notes-alias-main", str(self.repo))]))
+        self.scan("2026-10-02T08:00:00+00:00")
+        at = "2026-10-02T12:00:00+00:00"
+        with patch("xiaomao.collect.utc_now", return_value=at):
+            path = self.repo / "README.md"
+            path.write_text("temporary change\n")
+            scan_authorized(self.conn, self.cfg, "website")
+            path.write_text("hello\n")
+            clean, = scan_authorized(self.conn, self.cfg, "notes-alias")["notes-alias"]
+            self.assertEqual((clean["status"], clean["daily_evidence_ok"]), ("unchanged", True))
+            self.assertEqual(plain_next_steps(annotate_bundle(self.bundle())), [])
+
+            path.write_text("current change\n")
+            scan_authorized(self.conn, self.cfg, "website")
+            self.assertEqual(plain_next_steps(annotate_bundle(self.bundle())),
+                             ["fixture：1 处未提交改动，记得提交"])
+
+    def test_manual_preview_uses_final_scan_for_changes_and_reminders(self):
+        from datetime import datetime
+        from xiaomao.config import save_config
+        from xiaomao.daily_jobs import run_daily
+
+        self.cfg.timezone = "Asia/Taipei"
+        self.cfg.daily_time = "21:30"
+        save_config(self.cfg)
+        self.scan("2026-10-02T08:00:00+00:00")
+        self.conn.commit()
+        path = self.repo / "README.md"
+        for hour, content, work in ((12, "new edit\n", True), (13, "hello\n", False)):
+            with self.subTest(dirty=work):
+                start = datetime.fromisoformat(f"2026-10-02T{hour:02}:00:00+00:00")
+                observed = start.replace(second=2)
+                end = observed.replace(second=3)
+                path.write_text(content)
+                with patch("xiaomao.daily_jobs.datetime", wraps=datetime) as clock, \
+                        patch("xiaomao.collect.utc_now", return_value=observed.isoformat()):
+                    clock.now.side_effect = [start, end, end]
+                    report, = run_daily(self.cfg, date="2026-10-02")
+                body = report.read_text()
+                self.assertIn("截止前预览", body)
+                self.assertEqual("1 处未提交改动，记得提交" in body, work)
+                self.assertEqual("1 处改动还没提交" in body, work)
+                if not work:
+                    self.assertIn("有过改动，但没有留下新的提交或未提交内容", body)
+
+    def test_prefix_registration_leaving_does_not_erase_explicit_dirty_checkout(self):
+        from xiaomao.config import ProjectSpec, WorktreeSpec
+        from xiaomao.delivery_state import annotate_bundle
+        from xiaomao.feature_render import plain_next_steps
+
+        linked = self.root / "linked"
+        git(self.repo, "worktree", "add", "-b", "include/notes", str(linked))
+        self.cfg.projects[0].display_name = "笔记"
+        self.cfg.projects[0].branch_prefixes = ["include/"]
+        self.cfg.projects.append(ProjectSpec("notes-linked", "笔记副本", str(linked),
+            [WorktreeSpec("notes-linked-main", str(linked))]))
+        self.scan("2026-10-01T13:00:00+00:00")
+        (linked / "README.md").write_text("linked checkout edit\n")
+        self.scan("2026-10-02T03:00:00+00:00")
+        self.assertEqual(plain_next_steps(annotate_bundle(self.bundle())), ["笔记：1 处未提交改动，记得提交"])
+
+        git(linked, "switch", "-c", "outside-prefix")
+        with patch("xiaomao.collect.utc_now", return_value="2026-10-02T03:05:00+00:00"):
+            scan_authorized(self.conn, self.cfg, "website")
+        bundle = self.bundle()
+        self.assertTrue(any(t["gone"] for t in bundle["projects"][0]["trees"] if t["path"] == str(linked.resolve())))
+        self.assertEqual(plain_next_steps(annotate_bundle(bundle)), ["笔记：1 处未提交改动，记得提交"])
+
     def test_error_is_partial_coverage_not_no_work_claim(self):
         from xiaomao.daily_jobs import notification_text
         from xiaomao.feature_render import render_plain_summary

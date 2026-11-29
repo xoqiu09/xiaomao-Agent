@@ -47,7 +47,7 @@
 
 | 东西 | 在哪 | 做什么 |
 | --- | --- | --- |
-| 晚报 | 通知，或 `xiaomao latest daily --print` | 上面那样的白话总结，最多 3 个项目、每个最多 3 条 |
+| 晚报 | 通知，或 `xiaomao latest daily --print` | 上面那样的白话总结，最多展开 3 个项目，每个最多 3 条。其余有进展的项目各列一行 |
 | 依据 | 菜单「查看日报依据」，或 `xiaomao latest daily --details --print` | 晚报背后的完整记录：每个提交的状态和判断依据、采集问题等。晚报只是精简版，依据一条不少 |
 | 菜单栏 | 屏幕右上角的小猫图标（SwiftBar 插件） | 今天的摘要、明天先做什么、很久没提交的项目，每分钟刷新 |
 | 问小猫 | 菜单「问小猫…」，或 `xiaomao ask "问题"` | 用本机模型回答关于最近几天项目的问题，见下一节 |
@@ -145,6 +145,8 @@ python3.11 -m xiaomao --home /tmp/xiaomao-try projects discover --root /path/to/
 ## 开发
 
 ### 测试
+
+目前共有 367 项测试，其中 2 项需要可选的 MCP SDK。
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3.11 -m unittest discover -s tests

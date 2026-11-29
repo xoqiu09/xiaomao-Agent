@@ -178,6 +178,103 @@ class AskTests(unittest.TestCase):
         self.assertEqual([(b["source"], b["purpose"]) for b in sent["project_briefs"]],
                          [("brief:notes", "保存读书笔记。")])
 
+    def test_ask_receives_the_validated_change_displayed_in_the_evening_report(self):
+        from tests.feature_helpers import response
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = init_repo(root / "repo")
+        home = root / "home"
+        cfg = website_fixture_config(home, repo)
+        cfg.timezone = "Asia/Taipei"
+        save_config(cfg)
+        git(repo, "remote", "add", "origin", str(root / "remote.git"))
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        scan(cfg, "2026-10-01T13:40:00+00:00")
+
+        (repo / "export.py").write_text("def export_notes(notes):\n    return [note.title for note in notes]\n")
+        git(repo, "add", "export.py")
+        at = "2026-10-02T03:00:00+00:00"
+        with patch.dict("os.environ", {"GIT_COMMITTER_DATE": at, "GIT_AUTHOR_DATE": at}):
+            git(repo, "commit", "-m", "调整导出")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        scan(cfg, "2026-10-02T07:00:00+00:00")
+
+        change = "导出时保留每条笔记的标题"
+        daily_model = Mock()
+        daily_model.generate_json.side_effect = lambda **kw: response(json.loads(kw["user"]), change)
+        with patch("xiaomao.collect.utc_now", return_value=NOW.isoformat()):
+            report, = run_daily(cfg, date="2026-10-02", now=NOW, with_model=True,
+                                client_factory=lambda cfg: daily_model)
+        self.assertIn(f"{change}  🟢 已合并", report.read_text())
+
+        ns = Namespace(question="导出具体改了什么？", days=7, project="website", model=None)
+        client = FakeClient({"answer": change, "sources": ["2026-10-02"]})
+        code = ask_command(ns, home, client_factory=lambda cfg: client, today="2026-10-03",
+                           out=io.StringIO(), err=io.StringIO())
+        self.assertEqual(code, 0)
+        day, = json.loads(client.calls[0]["user"])["records"]
+        self.assertEqual(day["date"], "2026-10-02")
+        project, = day["projects"]
+        self.assertEqual(project["project"], "fixture")
+        self.assertIn(change, json.dumps(project, ensure_ascii=False))
+        self.assertEqual(project["changes"], [{"text": change, "where": "🟢 已合并"}])
+        self.assertNotIn("export.py", client.calls[0]["user"])
+
+        # Older backfills stored live labels next to the night's unpushed list.
+        with open_db_readonly(home / "xiaomao.sqlite") as conn:
+            bundle, = recent_bundles(conn, cfg, days=7, until="2026-10-03")
+        stored_project, = bundle["projects"]
+        info = stored_project["delivery_state"]
+        sha, = info["commits"]
+        rechecked_at = "2026-10-03T02:00:00+00:00"
+        info.update(unpushed=[sha], unpushed_window_at=NOW.isoformat(),
+                    unpushed_check={"at": rechecked_at, "count": 0, "incomplete": False})
+        day, = build_packet([bundle], "website")
+        project, = day["projects"]
+        self.assertEqual(project["commits"], [{"title": "调整导出", "where": "🟠 仅本机"}])
+        self.assertEqual(project["changes"], [{"text": change, "where": "🟠 仅本机"}])
+        status, = day["status"]
+        self.assertEqual(status["delivery_recheck"]["at"], rechecked_at)
+        self.assertEqual(status["delivery_recheck"]["commits"], [{"title": "调整导出", "where": "🟢 已合并"}])
+
+    def test_old_daily_without_functional_summary_keeps_redacted_test_commit_title(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = init_repo(root / "repo")
+        home = root / "home"
+        cfg = website_fixture_config(home, repo)
+        cfg.timezone = "Asia/Taipei"
+        save_config(cfg)
+        scan(cfg, "2026-10-01T13:40:00+00:00")
+        test_file = repo / "tests/test_reading.py"
+        test_file.parent.mkdir()
+        test_file.write_text("def test_empty_list():\n    assert reading_list() == []\n")
+        git(repo, "add", "tests/test_reading.py")
+        at = "2026-10-02T03:00:00+00:00"
+        secret = "ghp_" + "a" * 36
+        title = "补上空书单的回归测试"
+        with patch.dict("os.environ", {"GIT_COMMITTER_DATE": at, "GIT_AUTHOR_DATE": at}):
+            git(repo, "commit", "-m", f"{title} {secret}")
+        with patch("xiaomao.collect.utc_now", return_value="2026-10-02T04:00:00+00:00"):
+            report, = run_daily(cfg, date="2026-10-02", now=NOW)
+        self.assertIn("更新了测试或测试样例", report.read_text())
+        self.assertNotIn(title, report.read_text())
+
+        # Simulate a stored report made before functional summaries existed.
+        db = home / "xiaomao.sqlite"
+        with open_db(db) as conn:
+            bundle, = recent_bundles(conn, cfg, days=7, until="2026-10-03")
+            bundle.pop("functional_records", None)
+            conn.execute("UPDATE daily_windows SET bundle_json=?", (json.dumps(bundle, ensure_ascii=False),))
+        ns = Namespace(question="哪条测试补上了？", days=7, project="website", model=None)
+        client = FakeClient({"answer": title, "sources": ["2026-10-02"]})
+        self.assertEqual(ask_command(ns, home, client_factory=lambda cfg: client, today="2026-10-03",
+                                     out=io.StringIO(), err=io.StringIO()), 0)
+        message = client.calls[0]["user"]
+        self.assertNotIn(secret, message)
+        project, = json.loads(message)["records"][0]["projects"]
+        self.assertNotIn("changes", project)
+        self.assertEqual(project["commits"], [{"title": f"{title} [redacted]", "where": "🟠 仅本机"}])
+
     def test_revoked_window_is_never_sent_to_model(self):
         from dataclasses import replace
         save_config(replace(self.cfg, projects=[p for p in self.cfg.projects if p.project_id != "website"]))
