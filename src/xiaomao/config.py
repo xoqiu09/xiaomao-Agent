@@ -322,7 +322,7 @@ def default_config(home: Path | None = None) -> AppConfig:
             volume_uuid=DEFAULT_EXTERNAL_UUID,
             volume_name="LocalDevData",
         ),
-        projects=default_projects(),
+        projects=[],
     )
 
 

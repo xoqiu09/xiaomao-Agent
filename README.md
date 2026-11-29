@@ -4,6 +4,17 @@
 
 它每天晚上告诉你三件事：今天哪些项目有进展，每项改动的代码现在在哪，明天从哪继续。它读取你登记的个人仓库。如果你还配置了个人目录，它也会扫描其中 `origin` 远端地址匹配指定个人 GitHub 账号的仓库。它只读不写，不替你写代码，也不派活。
 
+## 离线看一份样例晚报
+
+克隆后，在仓库根目录用 Git 和 Python 3.11 或更高版本运行下面这条命令。它用测试里的虚构仓库和模拟回答生成晚报和依据，并在终端显示两份文件。无需安装小猫或 Ollama。
+
+```bash
+XIAOMAO_DEMO="$(mktemp -d)" &&
+  TZ=Asia/Taipei GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
+    python3 -m tests.feature_scenario --output "$XIAOMAO_DEMO" &&
+  cat "$XIAOMAO_DEMO/sample-body.txt" "$XIAOMAO_DEMO/sample-detail.txt"
+```
+
 ## 每天你会收到什么
 
 每晚 21:30 结束当天的统计，大约 21:45 前送达一份晚报，同时弹一条系统通知。下面两行来自用虚构项目生成的晚报，省略了状态图标。见[晚报测试](tests/test_plain_report.py)。
@@ -28,8 +39,8 @@
 
 | 东西 | 在哪 | 做什么 |
 | --- | --- | --- |
-| 晚报 | 通知，或 `xiaomao latest daily --print` | 上面那样的白话总结，最多展开 3 个项目，每个最多 3 条。其余有进展的项目各列一行 |
-| 依据 | 菜单「查看日报依据」，或 `xiaomao latest daily --details --print` | 列出提交状态、判断理由和采集问题。内容过长时，文件末尾会提示已达到展示上限，原始记录仍保留 |
+| 晚报 | 通知，或生成晚报后运行 `xiaomao latest daily --print` | 上面那样的白话总结，最多展开 3 个项目，每个最多 3 条。其余有进展的项目各列一行 |
+| 依据 | 菜单「查看日报依据」，或生成晚报后运行 `xiaomao latest daily --details --print` | 列出提交状态、判断理由和采集问题。内容过长时，文件末尾会提示已达到展示上限，原始记录仍保留 |
 | 菜单栏 | 屏幕右上角的小猫图标（SwiftBar 插件） | 今天的摘要、明天先做什么、很久没提交的项目，每分钟刷新 |
 | 问小猫 | 菜单「问小猫…」，或 `xiaomao ask "问题"` | 用本机模型回答关于最近几天项目的问题，见下一节 |
 
@@ -80,29 +91,51 @@
 
 ### 先在临时目录试一下
 
-不需要安装，直接从源码运行。试用时一定要用 `--home` 指定一个临时目录，免得写进正式数据。
+不需要安装。请打开一个单独的终端，在仓库根目录运行下面的命令。它会创建临时数据目录，并让这个终端接下来的小猫命令都使用它。创建失败时会退出这个终端。
 
 ```bash
+XIAOMAO_HOME="$(mktemp -d)" || exit 1
+export XIAOMAO_HOME
 export PYTHONPATH="$PWD/src"
-python3.11 -m xiaomao --home /tmp/xiaomao-try init
-python3.11 -m xiaomao --home /tmp/xiaomao-try doctor
-python3.11 -m xiaomao --home /tmp/xiaomao-try projects discover --root /path/to/your/projects
+python3 -m xiaomao init
+python3 -m xiaomao doctor
+python3 -m xiaomao projects discover --root "$PWD"
 ```
 
-下面的命令都假设已经 `pip install -e .` 装好了 `xiaomao` 命令；没装的话，把 `xiaomao` 换成 `python3.11 -m xiaomao` 即可。
+首次初始化的项目清单是空的。上面的 `discover` 只列出发现的仓库。确认当前目录是你想扫描的个人仓库后，在同一个终端运行下面这段，把项目编号、仓库路径和工作树写进试用目录的 `config.json`，再扫描一次。这里的工作树就是你打开来编辑项目文件的目录。
+
+```bash
+python3 - "$XIAOMAO_HOME/config.json" "$PWD" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+config_path, repo = Path(sys.argv[1]), sys.argv[2]
+config = json.loads(config_path.read_text(encoding="utf-8"))
+config["projects"] = [{
+    "project_id": "tryout",
+    "approved_root": repo,
+    "worktrees": [{"worktree_id": "tryout-main", "path": repo}],
+}]
+config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+python3 -m xiaomao scan
+```
+
+试用时在同一个终端运行下面的命令，把开头的 `xiaomao` 换成 `python3 -m xiaomao`。试用结束后退出这个终端。已用 `pip install -e .` 安装 `xiaomao` 的读者，可以在其他终端直接使用表中的写法。
 
 ### 常用命令
 
 | 想做什么 | 命令 |
 | --- | --- |
-| 看最新晚报 / 依据 | `xiaomao latest daily --print` / `xiaomao latest daily --details --print` |
-| 生成某天的晚报（不发通知、不用模型） | `xiaomao daily --date 2026-11-09` |
+| 看已生成的最新晚报 / 依据 | `xiaomao latest daily --print` / `xiaomao latest daily --details --print` |
+| 生成某天的晚报并打印文件路径（不发通知、不用模型） | `xiaomao daily --date 2026-11-09`。需要先登记项目或配置个人仓库目录。补报用已有记录，没有当天记录时会提示没读到进度 |
 | 生成并让模型补充解读 | `xiaomao daily --with-model` |
 | 问问题 | `xiaomao ask "这周 xiuqiu-site 做了什么"`，可加 `--days 3`、`--project 项目ID`、`--model 模型名` |
 | 手动扫描一次 | `xiaomao scan` |
 | 看运行是否正常 | `xiaomao health` |
 | 暂停 / 恢复扫描或模型 | `xiaomao pause scan`、`xiaomao resume scan`（模型用 `infer`） |
-| 登记和调整项目 | `xiaomao projects discover`、`xiaomao projects configure --project 项目ID --worktrees all` |
+| 发现仓库、调整已登记项目 | `xiaomao projects discover`、`xiaomao projects configure --project 项目ID --worktrees all` |
 | 设置晚报时间和通知 | `xiaomao projects configure --time 21:30 --timezone Asia/Taipei --notify on` |
 | 跨 Agent 保存文档和交接 | `xiaomao docs ...`，见[文档交接说明](docs/DOCUMENT_HANDOFF.md) |
 
@@ -127,7 +160,7 @@ python3.11 -m xiaomao --home /tmp/xiaomao-try projects discover --root /path/to/
 
 ### 测试
 
-目前共有 383 项测试，其中 2 项需要可选的 MCP SDK。
+文档交接的 MCP 测试需要可选的 MCP SDK。
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3.11 -m unittest discover -s tests
