@@ -24,7 +24,7 @@ PACKET_CHAR_BUDGET = 16_000
 MAX_COMMITS_PER_PROJECT = 12
 MAX_BRIEF_CHARS = 400
 MAX_HANDOFFS = 5
-MAX_HANDOFF_CHARS = 1500
+HANDOFF_PREVIEW_CHARS = 1500
 KINDS = ("project", "general", "defer")
 
 SCHEMA = {
@@ -43,6 +43,7 @@ SYSTEM = (
     "你是小猫，用户的个人项目进度秘书。用简体中文白话回答，不超过 8 句。只输出 JSON。"
     "资料只有用户消息里的三部分：records 是每天的晚报记录，project_briefs 是各项目是做什么的，"
     "handoffs 是用户保存的交接。每条资料都有 source 编号（记录用日期 YYYY-MM-DD）。"
+    "交接的 excerpt 为 true 时只读到了节选，不能凭节选断定最终决定。"
     "问题分三种，填在 kind："
     "project：关于用户项目的问题，只根据资料回答，不要猜测；说出具体做了哪些事，不要只说「有更新」；"
     "projects 里有 changes 时优先使用这些晚报中的功能短句，缺少短句时可参考 commits 的提交标题。"
@@ -121,7 +122,7 @@ def project_facts(project: dict, changes=()) -> dict:
     return facts
 
 
-def project_status(project: dict, *, previously_pushed: bool = False) -> dict | None:
+def project_status(project: dict, *, previously_pushed: bool = False, include_zero: bool = False) -> dict | None:
     """End-of-day counts and any separately dated follow-up."""
     from xiaomao.delivery_state import unpushed_count
     from xiaomao.feature_render import _commit_title, _state_label
@@ -132,7 +133,8 @@ def project_status(project: dict, *, previously_pushed: bool = False) -> dict | 
     unpushed, minimum = unpushed_count(info)
     status = {"uncommitted_files": info.get("dirty_files", 0) if info else None, "unpushed_commits": unpushed,
               "pushed_not_merged_in_window": sum(s == "pushed" for s in info.get("commits", {}).values())}
-    if not previously_pushed and not check and not (info and unpushed is None) and not any(status.values()):
+    if not (include_zero and unpushed == 0 or previously_pushed or check
+            or (info and unpushed is None) or any(status.values())):
         return None
     status["pushed_not_merged_total"] = None
     if minimum:
@@ -174,7 +176,8 @@ def build_packet(bundles: list[dict], project: str | None = None) -> list[dict]:
         statuses = []
         for entry in chosen:
             repo_id = entry["repo_id"]
-            status = project_status(entry, previously_pushed=repo_id in previously_pushed)
+            status = project_status(entry, previously_pushed=repo_id in previously_pushed,
+                                    include_zero=project is not None)
             if status is not None:
                 statuses.append(status)
                 if status["pushed_not_merged_in_window"]:
@@ -207,19 +210,60 @@ def project_briefs(cfg, project: str | None = None) -> list[dict]:
     return briefs
 
 
-def recent_handoffs(cfg) -> list[dict]:
+def recent_handoffs(cfg, *, char_budget: int) -> list[dict]:
     """Latest revisions in the registered document library, bounded; empty when none is registered."""
-    if not cfg.docs_home:
+    if not cfg.docs_home or char_budget <= 0:
         return []
     from xiaomao.documents import DocumentStore
     try:
         store = DocumentStore(Path(cfg.docs_home))
         handoffs = []
+        excerpts = []
         for doc in store.list(limit=MAX_HANDOFFS)["documents"]:
-            body = store.read(doc["document_id"], max_chars=MAX_HANDOFF_CHARS)
-            handoffs.append({"source": f"doc:{doc['document_id']}", "title": body["title"],
-                             "project": body["project_id"] or "个人资料", "updated_at": doc.get("updated_at"),
-                             "content": body["content"]})
+            body = store.read(doc["document_id"], max_chars=HANDOFF_PREVIEW_CHARS)
+            handoff = {"source": f"doc:{doc['document_id']}", "title": body["title"],
+                       "project": body["project_id"] or "个人资料", "updated_at": doc.get("updated_at"),
+                       "content": body["content"],
+                       "excerpt": body["completeness"] == "excerpt" or body["next_offset"] is not None}
+            size = len(json.dumps(handoff, ensure_ascii=False))
+            separator = 2 if handoffs else 0
+            cost = size + separator
+            if cost > char_budget:
+                content = handoff["content"]
+                handoff.update(content="", excerpt=True)
+                text_budget = char_budget - separator - len(json.dumps(handoff, ensure_ascii=False))
+                end = 0
+                # Count escaped JSON characters and keep a proper prefix.
+                for char in content[:-1]:
+                    char_cost = len(json.dumps(char, ensure_ascii=False)) - 2  # surrounding quotes
+                    if char_cost > text_budget:
+                        break
+                    text_budget -= char_cost
+                    end += 1
+                if end:
+                    handoff["content"] = content[:end]
+                    handoffs.append(handoff)
+                    char_budget = text_budget
+                break
+            handoffs.append(handoff)
+            char_budget -= cost
+            if body["next_offset"] is not None:
+                excerpts.append((handoff, body, size))
+
+        # Keep the previews that fit before spending the remaining space to finish them.
+        for handoff, body, size in excerpts:
+            offset = body["next_offset"]
+            remaining = body["total_chars"] - offset
+            saved_excerpt = body["completeness"] == "excerpt"
+            flag_cost = 0 if saved_excerpt else 1  # false takes one more character than true
+            if remaining + flag_cost > char_budget:
+                continue
+            page = store.read(body["document_id"], revision=body["revision"], offset=offset, max_chars=remaining)
+            full = dict(handoff, content=handoff["content"] + page["content"], excerpt=saved_excerpt)
+            extra = len(json.dumps(full, ensure_ascii=False)) - size
+            if extra <= char_budget:
+                handoff.update(full)
+                char_budget -= extra
     except (OSError, ValueError, KeyError):
         return []
     return handoffs
@@ -232,11 +276,10 @@ def material(cfg, days: list[dict], project: str | None) -> tuple[dict, dict, bo
     handoffs_unavailable = False
     if not project:
         try:
-            packet["handoffs"] = recent_handoffs(cfg)
+            available = PACKET_CHAR_BUDGET - len(json.dumps(packet, ensure_ascii=False))
+            packet["handoffs"] = recent_handoffs(cfg, char_budget=available)
         except sqlite3.Error:
             handoffs_unavailable = True
-    while packet["handoffs"] and len(json.dumps(packet, ensure_ascii=False)) > PACKET_CHAR_BUDGET:
-        packet["handoffs"].pop()
     labels = {d["date"]: f"{int(d['date'][5:7])}月{int(d['date'][8:10])}日的晚报" for d in days}
     labels.update({b["source"]: f"{b['project']} 的项目说明" for b in packet["project_briefs"]})
     labels.update({h["source"]: f"交接《{h['title']}》" for h in packet["handoffs"]})

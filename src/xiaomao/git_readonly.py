@@ -69,11 +69,11 @@ def run_git(worktree: Path, *args: str, check: bool = True, timeout: int = 30,
 
 @overload
 def run_git(worktree: Path, *args: str, check: bool = True, timeout: int = 30,
-            raw: Literal[True]) -> subprocess.CompletedProcess[bytes]: ...
+            raw: Literal[True], input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]: ...
 
 
 def run_git(worktree: Path, *args: str, check: bool = True, timeout: int = 30,
-            raw: bool = False) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+            raw: bool = False, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     argv = [
         "git",
         "--no-optional-locks",
@@ -87,6 +87,7 @@ def run_git(worktree: Path, *args: str, check: bool = True, timeout: int = 30,
             argv,
             check=False,
             capture_output=True,
+            input=input_bytes,
             text=not raw,
             timeout=timeout,
             env=_git_env(),
